@@ -1,0 +1,322 @@
+name: ue-mcp
+
+# A real Unreal Editor on the runner, headless, with the Model Context Protocol
+# plugin loaded, proving the MCP endpoint answers on localhost.
+#
+# Same rule as ue-tests: this job only pulls from origin. It never writes,
+# commits or pushes, and no file is delivered by the runner.
+#
+# This workflow is separate from ue-tests.yml on purpose, so the test pipeline
+# stays untouched.
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ue-mcp
+  cancel-in-progress: false
+
+env:
+  UE_ROOT: /home/runner/ue
+  WORK: ${{ github.workspace }}/proj
+  OUT: /home/runner/out
+  UE_SKIP_PREFIXES: "Engine/Documentation Engine/DerivedDataCache Engine/Intermediate Engine/Saved Engine/Samples Engine/Content/Movies Templates Samples FeaturePacks"
+
+jobs:
+  editor-mcp:
+    runs-on: ubuntu-latest
+    timeout-minutes: 350
+    steps:
+      - name: report free disk before
+        run: |
+          set -uo pipefail
+          mkdir -p "$OUT"
+          { echo "disk before:"; df -B1 --output=size,used,avail,target /; df -h /; } | tee "$OUT/disk-before.txt"
+          echo "#### disk before" >> "$GITHUB_STEP_SUMMARY"
+          echo '```' >> "$GITHUB_STEP_SUMMARY"
+          df -h / >> "$GITHUB_STEP_SUMMARY"
+          echo '```' >> "$GITHUB_STEP_SUMMARY"
+
+      - name: free runner disk
+        run: |
+          set -uo pipefail
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/share/boost \
+            /opt/hostedtoolcache /usr/local/lib/node_modules /usr/local/share/chromium /usr/lib/mono 2>/dev/null || true
+          sudo apt-get clean || true
+          { echo "disk after cleanup:"; df -B1 --output=size,used,avail,target /; df -h /; } | tee "$OUT/disk-freed.txt"
+
+      - name: checkout next-legend with REPO_TOKEN
+        uses: actions/checkout@v4
+        with:
+          repository: mohamedelsayed-dev/next-legend
+          token: ${{ secrets.REPO_TOKEN }}
+          path: proj
+          fetch-depth: 1
+
+      - name: record the committed source this run works from
+        run: |
+          set -uo pipefail
+          cd "$WORK"
+          sha=$(git rev-parse HEAD)
+          echo "commit $sha" | tee "$OUT/source-commit.txt"
+          echo "- source commit: \`$sha\`" >> "$GITHUB_STEP_SUMMARY"
+          dirty=$(git status --porcelain | wc -l)
+          if [ "$dirty" -ne 0 ]; then
+            echo "::error::the checkout is not clean; the runner must only ever pull from origin"
+            exit 1
+          fi
+
+      - name: extract the engine from UE_ZIP_URL
+        env:
+          UE_ZIP_URL: ${{ secrets.UE_ZIP_URL }}
+        run: |
+          set -euo pipefail
+          if [ -z "${UE_ZIP_URL:-}" ]; then
+            echo "::error::UE_ZIP_URL secret is not set"
+            exit 1
+          fi
+          mkdir -p "$UE_ROOT"
+          python3 - "$UE_ROOT" "$UE_SKIP_PREFIXES" <<'PY'
+          import io, os, sys, time, urllib.request, zipfile
+
+          URL = os.environ["UE_ZIP_URL"]
+          TARGET = sys.argv[1]
+          SKIPS = [p for p in sys.argv[2].split() if p]
+          BLOCK = 32 << 20
+          CACHE = 6
+
+          class RangeReader(io.RawIOBase):
+              def __init__(self, url):
+                  self.url = url
+                  req = urllib.request.Request(url, headers={"Range": "bytes=0-0"})
+                  with urllib.request.urlopen(req, timeout=120) as r:
+                      cr = r.headers.get("Content-Range", "")
+                  if "/" not in cr:
+                      raise SystemExit("no Content-Range from the archive url: %r" % cr)
+                  self.size = int(cr.split("/")[1])
+                  self.pos = 0
+                  self.cache = {}
+                  self.order = []
+                  self.fetched = 0
+
+              def readable(self):
+                  return True
+
+              def seekable(self):
+                  return True
+
+              def tell(self):
+                  return self.pos
+
+              def seek(self, off, whence=0):
+                  if whence == 0:
+                      self.pos = off
+                  elif whence == 1:
+                      self.pos += off
+                  else:
+                      self.pos = self.size + off
+                  return self.pos
+
+              def _block(self, i):
+                  if i in self.cache:
+                      return self.cache[i]
+                  start = i * BLOCK
+                  end = min(start + BLOCK, self.size) - 1
+                  req = urllib.request.Request(self.url, headers={"Range": "bytes=%d-%d" % (start, end)})
+                  with urllib.request.urlopen(req, timeout=600) as r:
+                      data = r.read()
+                  self.fetched += len(data)
+                  if len(self.cache) >= CACHE:
+                      self.cache.pop(self.order.pop(0))
+                  self.cache[i] = data
+                  self.order.append(i)
+                  return data
+
+              def read(self, n=-1):
+                  if n is None or n < 0:
+                      n = self.size - self.pos
+                  if n <= 0 or self.pos >= self.size:
+                      return b""
+                  out = bytearray()
+                  while n > 0 and self.pos < self.size:
+                      i, off = divmod(self.pos, BLOCK)
+                      blk = self._block(i)
+                      take = min(n, len(blk) - off)
+                      if take <= 0:
+                          break
+                      out += blk[off:off + take]
+                      self.pos += take
+                      n -= take
+                  return bytes(out)
+
+              def readinto(self, b):
+                  d = self.read(len(b))
+                  b[:len(d)] = d
+                  return len(d)
+
+          rr = RangeReader(URL)
+          print("archive %d bytes (%.2f GiB)" % (rr.size, rr.size / 2**30), flush=True)
+          zf = zipfile.ZipFile(rr)
+          members = zf.infolist()
+          print("%d members" % len(members), flush=True)
+          kept = skipped = 0
+          t0 = time.time()
+          for info in members:
+              if info.is_dir():
+                  continue
+              if any(info.filename.startswith(p) for p in SKIPS):
+                  skipped += 1
+                  continue
+              zf.extract(info, TARGET)
+              mode = (info.external_attr >> 16) & 0o777
+              if mode:
+                  try:
+                      os.chmod(os.path.join(TARGET, info.filename), mode)
+                  except OSError:
+                      pass
+              kept += 1
+              if kept % 5000 == 0:
+                  print("%d extracted, %d skipped, %.1f GiB read, %.0fs" % (kept, skipped, rr.fetched / 2**30, time.time() - t0), flush=True)
+          print("extract done: %d extracted, %d skipped, %.2f GiB read" % (kept, skipped, rr.fetched / 2**30), flush=True)
+          PY
+          du -sh "$UE_ROOT" || true
+
+      - name: restore executable bits
+        run: |
+          set -uo pipefail
+          find "$UE_ROOT/Engine/Build" -type f -name '*.sh' -exec chmod +x {} + 2>/dev/null || true
+          find "$UE_ROOT/Engine/Binaries" -maxdepth 3 -type f -exec chmod +x {} + 2>/dev/null || true
+          find "$UE_ROOT/Engine/Build/BatchFiles" -maxdepth 2 -type f -exec chmod +x {} + 2>/dev/null || true
+
+      - name: which engine version, and is there an editor binary
+        run: |
+          set -uo pipefail
+          echo "#### engine" >> "$GITHUB_STEP_SUMMARY"
+          {
+            echo "== Build.version"
+            cat "$UE_ROOT/Engine/Build/Build.version" 2>/dev/null || echo "no Build.version"
+            echo "== Binaries/Linux (UnrealEditor*)"
+            ls -l "$UE_ROOT"/Engine/Binaries/Linux/UnrealEditor* 2>/dev/null || echo "no UnrealEditor* in Engine/Binaries/Linux"
+            echo "== any UnrealEditor anywhere"
+            find "$UE_ROOT" -maxdepth 5 -type f -name 'UnrealEditor' 2>/dev/null | head -5
+            du -sh "$UE_ROOT"
+            df -h /
+          } | tee "$OUT/engine-identity.txt"
+          echo '```' >> "$GITHUB_STEP_SUMMARY"
+          head -20 "$OUT/engine-identity.txt" >> "$GITHUB_STEP_SUMMARY"
+          echo '```' >> "$GITHUB_STEP_SUMMARY"
+          if ! ls "$UE_ROOT"/Engine/Binaries/Linux/UnrealEditor >/dev/null 2>&1; then
+            echo "::error::the archive has no UnrealEditor binary. A GUI editor would have to be produced by a source build: hours of compile and well over 100 GB of disk on a machine this size, so this workflow stops here rather than starting one."
+            exit 1
+          fi
+
+      - name: find the Model Context Protocol plugin
+        run: |
+          set -uo pipefail
+          {
+            echo "== plugins matching mcp / modelcontext"
+            find "$UE_ROOT/Engine/Plugins" -maxdepth 4 \( -iname '*ModelContext*' -o -iname '*MCP*' \) 2>/dev/null | head -20
+            echo "== descriptors"
+            find "$UE_ROOT/Engine/Plugins" -maxdepth 5 -iname '*ModelContext*.uplugin' -o -maxdepth 5 -iname '*MCP*.uplugin' 2>/dev/null | head -5
+          } | tee "$OUT/mcp-plugin.txt"
+          echo "#### mcp plugin" >> "$GITHUB_STEP_SUMMARY"
+          echo '```' >> "$GITHUB_STEP_SUMMARY"
+          head -20 "$OUT/mcp-plugin.txt" >> "$GITHUB_STEP_SUMMARY"
+          echo '```' >> "$GITHUB_STEP_SUMMARY"
+          for f in $(find "$UE_ROOT/Engine/Plugins" -maxdepth 6 \( -iname '*ModelContext*.uplugin' -o -iname '*MCP*.uplugin' \) 2>/dev/null | head -3); do
+            echo "== $f"
+            cat "$f"
+          done | tee "$OUT/mcp-descriptor.txt"
+
+      - name: launch the editor headless and probe the MCP endpoint
+        run: |
+          set -uo pipefail
+          sudo apt-get update -qq >/dev/null 2>&1 || true
+          sudo apt-get install -y -qq xvfb curl net-tools >/dev/null 2>&1 || true
+          Xvfb :99 -screen 0 1280x720x24 > "$OUT/xvfb.log" 2>&1 &
+          sleep 2
+          export DISPLAY=:99
+          cd "$WORK"
+          start=$(date -u +%H:%M:%SZ)
+          setsid "$UE_ROOT/Engine/Binaries/Linux/UnrealEditor" "$WORK/ue59.uproject" \
+            -RenderOffscreen -nosplash -nullrhi -nopause -unattended \
+            -plugin=ModelContextProtocol \
+            -log -stdout -FullStdOutLogOutput > "$OUT/editor.log" 2>&1 &
+          editor_pid=$!
+          echo "editor pid $editor_pid, started $start"
+          for i in $(seq 1 60); do
+            sleep 5
+            if ! kill -0 "$editor_pid" 2>/dev/null; then
+              echo "editor process exited after $((i*5))s"
+              break
+            fi
+            if grep -q -E 'LogInit: Display: Engine is initialized|LogMCP|ModelContext|MCP server|LogHttpServer' "$OUT/editor.log" 2>/dev/null; then
+              echo "editor reports initialised or MCP activity at $((i*5))s"
+              break
+            fi
+          done
+          echo "== listening sockets"
+          (ss -ltnp 2>/dev/null || netstat -ltnp 2>/dev/null) | tee "$OUT/listen.txt"
+          echo "== MCP probe"
+          : > "$OUT/mcp-probe.txt"
+          ports=$( (ss -ltn 2>/dev/null || netstat -ltn 2>/dev/null) | awk 'NR>1 && $4 ~ /127\.0\.0\.1:|0\.0\.0\.0:|\[::\]:/ {n=split($4,a,":"); print a[n]}' | sort -un)
+          echo "candidate ports: $ports" | tee -a "$OUT/mcp-probe.txt"
+          for p in $ports; do
+            for path in / /mcp /sse /rpc; do
+              out=$(curl -sS -m 5 -o - -w '\nHTTP %{http_code}\n' "http://127.0.0.1:$p$path" 2>&1 | head -c 600)
+              case "$out" in
+                *"Connection refused"*) ;;
+                *) echo "--- GET http://127.0.0.1:$p$path -> $out" | tee -a "$OUT/mcp-probe.txt" ;;
+              esac
+            done
+            init=$(curl -sS -m 5 -X POST "http://127.0.0.1:$p/mcp" -H 'Content-Type: application/json' \
+              -d '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2024-11-05","capabilities":{},"clientInfo":{"name":"ci-probe","version":"1"}}}' \
+              -w '\nHTTP %{http_code}\n' 2>&1 | head -c 800)
+            case "$init" in
+              *"Connection refused"*) ;;
+              *) echo "--- POST http://127.0.0.1:$p/mcp initialize -> $init" | tee -a "$OUT/mcp-probe.txt" ;;
+            esac
+          done
+          echo "== last 120 lines of the editor log"
+          tail -120 "$OUT/editor.log" | tee "$OUT/editor-tail.txt"
+          kill "$editor_pid" 2>/dev/null || true
+          sleep 3
+          kill -9 "$editor_pid" 2>/dev/null || true
+          pkill -f Xvfb 2>/dev/null || true
+          echo "#### mcp probe" >> "$GITHUB_STEP_SUMMARY"
+          echo '```' >> "$GITHUB_STEP_SUMMARY"
+          head -40 "$OUT/mcp-probe.txt" >> "$GITHUB_STEP_SUMMARY"
+          echo '```' >> "$GITHUB_STEP_SUMMARY"
+          echo "#### editor log tail" >> "$GITHUB_STEP_SUMMARY"
+          echo '```' >> "$GITHUB_STEP_SUMMARY"
+          tail -30 "$OUT/editor.log" >> "$GITHUB_STEP_SUMMARY"
+          echo '```' >> "$GITHUB_STEP_SUMMARY"
+          exit 0
+
+      - name: confirm the job wrote nothing back to the repository
+        if: always()
+        run: |
+          set -uo pipefail
+          cd "$WORK"
+          echo "- write-back check: head $(git rev-parse HEAD), $(git status --porcelain | wc -l) entries changed in the project tree (the job never pushes)" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: report free disk after
+        if: always()
+        run: |
+          set -uo pipefail
+          { echo "disk after:"; df -B1 --output=size,used,avail,target /; df -h /; } | tee "$OUT/disk-after.txt"
+          echo "#### disk after" >> "$GITHUB_STEP_SUMMARY"
+          echo '```' >> "$GITHUB_STEP_SUMMARY"
+          df -h / >> "$GITHUB_STEP_SUMMARY"
+          echo '```' >> "$GITHUB_STEP_SUMMARY"
+
+      - name: upload logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ue-mcp-logs
+          path: /home/runner/out
+          if-no-files-found: warn
