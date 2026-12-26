@@ -116,7 +116,7 @@ jobs:
             echo
             echo "Goal: make that row true in the game."
             echo
-            echo "Rails: your own build/<short-name> branch off main, nothing into main, never force-push, no pull request. Push the branch when you are done. Other Codex jobs are working other rows at the same time."
+            echo "Rails: your own build/<short-name> branch off main, unless the row names an existing branch to continue, then continue on that branch; nothing into main, never force-push, no pull request. Push the branch when you are done. Other Codex jobs are working other rows at the same time."
             echo
             echo "This job has no engine and cannot build; a separate run proves every branch afterwards."
             echo
