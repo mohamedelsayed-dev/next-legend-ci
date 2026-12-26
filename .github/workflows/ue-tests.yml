@@ -224,13 +224,24 @@ jobs:
       - name: restore executable bits
         run: |
           set -uo pipefail
-          # zipfile.extract does not restore modes; make every shell script and
-          # every binary under the engine executable before anything runs.
+          # zipfile.extract does not restore modes. Every binary the build and the
+          # editor invoke has to be executable, including the bundled toolchain
+          # under Engine/Extras/ThirdPartyNotUE/SDKs, or SDK validation fails on a
+          # directory that looks correct.
           find "$UE_ROOT/Engine/Build" -type f -name '*.sh' -exec chmod +x {} + 2>/dev/null || true
           find "$UE_ROOT/Engine/Binaries" -maxdepth 3 -type f -exec chmod +x {} + 2>/dev/null || true
           find "$UE_ROOT/Engine/Build/BatchFiles" -maxdepth 2 -type f -exec chmod +x {} + 2>/dev/null || true
+          if [ -d "$UE_ROOT/Engine/Extras/ThirdPartyNotUE/SDKs" ]; then
+            echo "scanning the bundled SDKs for ELF executables and marking them executable"
+            find "$UE_ROOT/Engine/Extras/ThirdPartyNotUE/SDKs" -type f -print0 2>/dev/null \
+              | xargs -0 -r file 2>/dev/null \
+              | awk -F: '/ELF/ && /executable/ {print $1}' \
+              | while read -r f; do chmod +x "$f" 2>/dev/null || true; done
+            # belt and braces for the toolchain bin directories
+            find "$UE_ROOT/Engine/Extras/ThirdPartyNotUE/SDKs" -type d -name bin -exec sh -c 'chmod -R +x "$1"/* 2>/dev/null || true' _ {} \; 2>/dev/null || true
+          fi
           chmod +x "$UE_ROOT/Engine/Build/BatchFiles/Linux/Build.sh" 2>/dev/null || true
-          ls -l "$UE_ROOT/Engine/Build/BatchFiles/Linux/Build.sh" | tee "$OUT/exec-bits.txt"
+          { ls -l "$UE_ROOT/Engine/Build/BatchFiles/Linux/Build.sh"; } | tee "$OUT/exec-bits.txt"
 
       - name: engine toolchain check
         run: |
@@ -239,8 +250,28 @@ jobs:
           {
             ls -l "$UE_ROOT/Engine/Build/BatchFiles/Linux/Build.sh" || echo "MISSING Build.sh"
             ls -l "$UE_ROOT/Engine/Binaries/Linux/UnrealEditor-Cmd" || echo "MISSING UnrealEditor-Cmd"
-            echo "clang:"; find "$UE_ROOT" -maxdepth 8 -type f -name 'clang*' 2>/dev/null | head -5
-            echo "ld.lld:"; find "$UE_ROOT" -maxdepth 8 -type f -name 'ld.lld' 2>/dev/null | head -3
+            echo "clang:"; find "$UE_ROOT/Engine/Extras/ThirdPartyNotUE/SDKs" -type f -name 'clang*' 2>/dev/null | head -5
+            echo "ld.lld:"; find "$UE_ROOT/Engine/Extras/ThirdPartyNotUE/SDKs" -type f -name 'ld.lld' 2>/dev/null | head -3
+            CLANG=$(find "$UE_ROOT/Engine/Extras/ThirdPartyNotUE/SDKs" -type f -name 'clang' 2>/dev/null | head -1)
+            if [ -n "$CLANG" ]; then
+              echo "running: $CLANG --version"
+              "$CLANG" --version 2>&1 | head -3
+              echo "clang exit code: ${PIPESTATUS[0]}"
+            else
+              echo "no clang binary found under Engine/Extras/ThirdPartyNotUE/SDKs"
+            fi
+            LLD=$(find "$UE_ROOT/Engine/Extras/ThirdPartyNotUE/SDKs" -type f -name 'ld.lld' 2>/dev/null | head -1)
+            if [ -n "$LLD" ]; then
+              echo "running: $LLD --version"
+              "$LLD" --version 2>&1 | head -2
+              echo "ld.lld exit code: ${PIPESTATUS[0]}"
+            fi
+            ISPC=$(find "$UE_ROOT/Engine" -type f -name 'ispc' 2>/dev/null | head -1)
+            if [ -n "$ISPC" ]; then
+              echo "running: $ISPC --version"
+              "$ISPC" --version 2>&1 | head -2
+              echo "ispc exit code: ${PIPESTATUS[0]}"
+            fi
             du -sh "$UE_ROOT"
             df -h /
           } | tee "$OUT/toolchain.txt"
@@ -362,5 +393,9 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: ue-tests-logs
-          path: /home/runner/out
+          # build.log quotes compiler lines from the private next-legend source and
+          # this repository is public, so it is deliberately not uploaded.
+          path: |
+            /home/runner/out
+            !/home/runner/out/build.log
           if-no-files-found: warn
