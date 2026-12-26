@@ -40,15 +40,31 @@ env:
   UE_SKIP_PREFIXES: "Engine/Documentation Engine/DerivedDataCache Engine/Saved Engine/Samples Engine/Content/Movies Templates Samples FeaturePacks"
 
 jobs:
+  prepare:
+    runs-on: ubuntu-latest
+    outputs:
+      slots: ${{ steps.set.outputs.slots }}
+    steps:
+      - id: set
+        env:
+          N: ${{ inputs.count }}
+        run: |
+          set -euo pipefail
+          n=$(( N ))
+          if [ "$n" -lt 1 ]; then n=1; fi
+          if [ "$n" -gt 4 ]; then n=4; fi
+          echo "slots=$(python3 -c "import json,os;print(json.dumps(list(range(int(os.environ['n'])))))" )" >> "$GITHUB_OUTPUT"
+          echo "slots for this wave: $(python3 -c "import json,os;print(json.dumps(list(range(int(os.environ['n'])))))")"
+
   codex:
+    needs: prepare
     runs-on: ubuntu-latest
     timeout-minutes: 300
-    if: ${{ matrix.slot < fromJSON(inputs.count) }}
     strategy:
       fail-fast: false
       max-parallel: 4
       matrix:
-        slot: [0, 1, 2, 3]
+        slot: ${{ fromJSON(needs.prepare.outputs.slots) }}
     steps:
       - name: which row this job takes
         run: |
