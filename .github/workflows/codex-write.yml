@@ -12,7 +12,7 @@ on:
         required: true
         default: "0"
       count:
-        description: "How many rows to run in parallel (1-20)"
+        description: "How many rows this run covers (1-96); GitHub queues them 20 at a time"
         required: false
         default: "20"
       ref:
@@ -47,7 +47,7 @@ jobs:
           N: ${{ inputs.count }}
         run: |
           set -euo pipefail
-          slots=$(python3 -c "import json,os;n=max(1,min(20,int(os.environ['N'] or 20)));print(json.dumps(list(range(n))))")
+          slots=$(python3 -c "import json,os;n=max(1,min(96,int(os.environ['N'] or 96)));print(json.dumps(list(range(n))))")
           echo "slots=$slots" >> "$GITHUB_OUTPUT"
           echo "slots: $slots"
 
@@ -58,6 +58,7 @@ jobs:
     strategy:
       fail-fast: false
       max-parallel: 20
+      # GitHub runs 20 at a time and queues the rest; a writing job needs no engine, so queueing costs nothing
       matrix:
         slot: ${{ fromJSON(needs.prepare.outputs.slots) }}
     steps:
