@@ -10,7 +10,7 @@ on:
       max_minutes:
         description: "Wall-clock limit for the Codex turn"
         required: false
-        default: "90"
+        default: "120"
       report_branch:
         description: "Branch the report is pushed to"
         required: false
@@ -32,7 +32,7 @@ env:
 jobs:
   audit:
     runs-on: ubuntu-latest
-    timeout-minutes: 150
+    timeout-minutes: 240
     steps:
       - uses: actions/checkout@v4
         with:
@@ -89,16 +89,18 @@ jobs:
             echo
             echo "The project is main plus the build/* branches on origin, which are not merged yet. They are all fetched into this clone as origin/build/<name>, and the full list is in $AUDIT/branches.txt. Work that exists only on those branches counts as part of the project: read it with git log, git diff main...origin/build/<name>, and git show origin/build/<name>:<path>."
             echo
+            echo "Be exhaustive, not sampled. Walk the repository file by file. For every requirement in the two documents, find the code that carries it - on main or on any branch - and judge it from the code you find, not from file names, branch names, or any earlier summary or handover document. Anything you cannot find is either missing or unverifiable, and you must say which of the two it is."
+            echo
             echo "Produce one report at docs/audit/completeness-audit.md, in exactly these three parts:"
             echo "1. Requirements. Every requirement the two documents set, each marked satisfied, partly satisfied, or missing, with one line saying what in the project satisfies it - a file, class, system or the branch that carries it - or what is absent. Count the branch work as part of the project."
-            echo "2. Still missing. A short plain list of what is not there yet. No padding, no restating requirements that are already met."
+            echo "2. Still missing. If nothing is missing, say plainly that nothing is missing and give the basis for saying so. If something is missing, list each one by name, in plain language. No padding, no restating requirements that are already met, and no vague middle."
             echo "3. Cannot verify without running the game. A short honest list of what cannot be judged from source alone - visuals, frames, feel, device behaviour, audio - named as a gap, not counted as done."
             echo
             echo "Rails: one new branch $REPORT_BRANCH off main, nothing into main, never force-push, no pull request. Commit the report and push that branch. This job has no engine and cannot run the game."
             echo
             echo "Answer in at most five lines: the branch, the commit, the three counts (satisfied, partly satisfied, missing), and what you could not verify."
           } > /home/runner/brief.txt
-          timeout "$(( MAX_MINUTES * 60 ))" codex exec --dangerously-bypass-approvals-and-sandbox --skip-git-repo-check --model gpt-6.3-astra --effort low --verbosity low --no-subagents --no-read-memories --web-search disabled - < /home/runner/brief.txt 2>&1 | tee "$OUT/codex.log"
+          timeout "$(( MAX_MINUTES * 60 ))" codex exec --dangerously-bypass-approvals-and-sandbox --skip-git-repo-check --model gpt-6.3-astra --effort high --verbosity low --no-subagents --no-read-memories --web-search disabled - < /home/runner/brief.txt 2>&1 | tee "$OUT/codex.log"
           echo "codex finished"
 
       - name: tokens used
