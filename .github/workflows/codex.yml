@@ -251,7 +251,7 @@ jobs:
         run: |
           set -uo pipefail
           if [ -s "$CODEX_HOME/auth.json" ]; then
-            if gh secret set CODEX_AUTH_JSON --repo mohamedelsayed-dev/next-legend-ci --body-file "$CODEX_HOME/auth.json"; then
+            if gh secret set CODEX_AUTH_JSON --repo mohamedelsayed-dev/next-legend-ci < "$CODEX_HOME/auth.json"; then
               echo "auth secret rotated for the next run"
             else
               echo "::warning::could not rotate the auth secret"
