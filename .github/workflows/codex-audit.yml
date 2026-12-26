@@ -3,6 +3,10 @@ name: codex-audit
 # Completeness audit: Codex reads the two source documents and compares them with
 # the whole project - main plus every build/* branch that is not merged yet - and
 # pushes one report branch. No engine, no build, nothing merged.
+#
+# A credit stop must not cost the walk twice: the Codex session is uploaded as an
+# artifact on success and on failure, its id is printed and saved, and a later run
+# can resume it with resume_session (plus the run id that holds the artifact).
 
 on:
   workflow_dispatch:
@@ -10,11 +14,19 @@ on:
       max_minutes:
         description: "Wall-clock limit for the Codex turn"
         required: false
-        default: "120"
+        default: "150"
       report_branch:
         description: "Branch the report is pushed to"
         required: false
         default: "build/completeness-audit"
+      resume_session:
+        description: "Codex session id to resume (blank = start a fresh session)"
+        required: false
+        default: ""
+      resume_run_id:
+        description: "Run id whose codex-sessions artifact holds that session"
+        required: false
+        default: ""
 
 permissions:
   contents: read
@@ -32,7 +44,7 @@ env:
 jobs:
   audit:
     runs-on: ubuntu-latest
-    timeout-minutes: 240
+    timeout-minutes: 260
     steps:
       - uses: actions/checkout@v4
         with:
@@ -49,7 +61,7 @@ jobs:
           git config user.name "codex-agent"
           git config user.email "codex-agent@users.noreply.github.com"
           git fetch origin '+refs/heads/*:refs/remotes/origin/*' --prune
-          mkdir -p "$AUDIT"
+          mkdir -p "$AUDIT" "$OUT"
           for f in master-prompt.txt phase0-plan.txt branches.txt; do
             git show "origin/codex/queue:codex/audit/$f" > "$AUDIT/$f"
           done
@@ -72,10 +84,26 @@ jobs:
           mkdir -p "$CODEX_HOME"
           printf '%s' "$CODEX_AUTH_JSON" > "$CODEX_HOME/auth.json"
 
+      - name: restore the session being resumed
+        env:
+          RESUME_SESSION: ${{ inputs.resume_session }}
+          RESUME_RUN: ${{ inputs.resume_run_id }}
+          GH_TOKEN: ${{ secrets.CODEX_PUSH_TOKEN }}
+        run: |
+          set -uo pipefail
+          if [ -z "${RESUME_SESSION:-}" ]; then echo "no resume requested"; exit 0; fi
+          if [ -z "${RESUME_RUN:-}" ]; then echo "::error::resume_session was given without resume_run_id"; exit 1; fi
+          gh run download "$RESUME_RUN" --repo mohamedelsayed-dev/next-legend-ci -n codex-sessions -D /home/runner/session-in
+          mkdir -p "$CODEX_HOME/sessions"
+          cp -a /home/runner/session-in/. "$CODEX_HOME/sessions/"
+          find "$CODEX_HOME/sessions" -name '*.jsonl' | head -5
+          echo "restored session $RESUME_SESSION from run $RESUME_RUN"
+
       - name: run codex
         env:
           MAX_MINUTES: ${{ inputs.max_minutes }}
           REPORT_BRANCH: ${{ inputs.report_branch }}
+          RESUME_SESSION: ${{ inputs.resume_session }}
         run: |
           set -uo pipefail
           ulimit -c 0 || true
@@ -102,16 +130,22 @@ jobs:
             echo
             echo "Answer in at most five lines: the branch, the commit, the three counts (satisfied, partly satisfied, missing), and what you could not verify."
           } > /home/runner/brief.txt
-          timeout "$(( MAX_MINUTES * 60 ))" codex exec --dangerously-bypass-approvals-and-sandbox --skip-git-repo-check --model gpt-6.3-astra --effort high --verbosity low --no-subagents --no-read-memories --web-search disabled - < /home/runner/brief.txt 2>&1 | tee "$OUT/codex.log"
+          if [ -n "${RESUME_SESSION:-}" ]; then
+            echo "resuming session $RESUME_SESSION"
+            timeout "$(( MAX_MINUTES * 60 ))" codex exec --dangerously-bypass-approvals-and-sandbox --skip-git-repo-check --model gpt-6.3-astra --effort high --verbosity low --no-subagents --no-read-memories --web-search disabled resume "$RESUME_SESSION" - < /home/runner/brief.txt 2>&1 | tee "$OUT/codex.log"
+          else
+            timeout "$(( MAX_MINUTES * 60 ))" codex exec --dangerously-bypass-approvals-and-sandbox --skip-git-repo-check --model gpt-6.3-astra --effort high --verbosity low --no-subagents --no-read-memories --web-search disabled - < /home/runner/brief.txt 2>&1 | tee "$OUT/codex.log"
+          fi
           echo "codex finished"
 
-      - name: tokens used
+      - name: record the session id
         if: always()
         run: |
           set -uo pipefail
-          grep -E "^tokens used" -A1 "$OUT/codex.log" | tail -2 | tee "$OUT/tokens.txt" || true
-          echo "#### audit" >> "$GITHUB_STEP_SUMMARY"
-          tail -12 "$OUT/codex.log" >> "$GITHUB_STEP_SUMMARY" || true
+          mkdir -p "$OUT"
+          sid=$(find "$CODEX_HOME/sessions" -name 'rollout-*.jsonl' -printf '%T@ %p\n' 2>/dev/null | sort -rn | head -1 | sed 's/.*-\([0-9a-f-]\{36\}\)\.jsonl/\1/')
+          echo "session id: ${sid:-unknown}" | tee -a "$GITHUB_STEP_SUMMARY"
+          printf '%s\n' "${sid:-}" > "$OUT/session-id.txt"
 
       - name: keep the codex session
         if: always()
@@ -121,6 +155,14 @@ jobs:
           path: /home/runner/.codex/sessions
           if-no-files-found: ignore
           retention-days: 7
+
+      - name: tokens used
+        if: always()
+        run: |
+          set -uo pipefail
+          grep -E "^tokens used" -A1 "$OUT/codex.log" | tail -2 | tee "$OUT/tokens.txt" || true
+          echo "#### audit" >> "$GITHUB_STEP_SUMMARY"
+          tail -12 "$OUT/codex.log" >> "$GITHUB_STEP_SUMMARY" || true
 
       - name: rotate the stored auth if codex refreshed it
         if: always()
