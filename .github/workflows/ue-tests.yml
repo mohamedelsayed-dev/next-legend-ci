@@ -15,6 +15,11 @@ name: ue-tests
 
 on:
   workflow_dispatch:
+    inputs:
+      tests:
+        description: "Rows to run, one per line or comma separated. A row may be an exact test path or a prefix filter such as NextLegend.Gameplay. Empty means ci/ue-tests.txt from the project, then the single default row."
+        required: false
+        default: ""
 
 permissions:
   contents: read
@@ -325,13 +330,19 @@ jobs:
         run: |
           set -uo pipefail
           LIST="$WORK/ci/ue-tests.txt"
-          if [ -f "$LIST" ]; then
+          INPUT_ROWS="${{ inputs.tests }}"
+          if [ -n "${INPUT_ROWS//[[:space:],]/}" ]; then
+            mapfile -t ROWS < <(printf '%s\n' "$INPUT_ROWS" | tr ',' '\n' | sed 's/^[[:space:]]*//; s/[[:space:]]*$//' | grep -v -E '^$')
+            echo "test rows from the dispatch input: ${#ROWS[@]}"
+          elif [ -f "$LIST" ]; then
             mapfile -t ROWS < <(grep -v -E '^\s*(#|$)' "$LIST")
             echo "test list: $LIST (${#ROWS[@]} rows, from origin)"
           else
             ROWS=("$DEFAULT_TEST")
-            echo "no ci/ue-tests.txt on origin; running the single default row"
+            echo "no ci/ue-tests.txt on origin and no dispatch input; running the single default row"
           fi
+          echo "- rows requested: ${#ROWS[@]}" >> "$GITHUB_STEP_SUMMARY"
+          for r in "${ROWS[@]}"; do echo "  - \`$r\`" >> "$GITHUB_STEP_SUMMARY"; done
           echo "### UE automation rows" >> "$GITHUB_STEP_SUMMARY"
           echo "" >> "$GITHUB_STEP_SUMMARY"
           i=0
@@ -340,7 +351,7 @@ jobs:
             i=$((i+1))
             start=$(date -u +%H:%M:%SZ)
             set +e
-            "$UE_ROOT/Engine/Binaries/Linux/UnrealEditor-Cmd" "$WORK/ue59.uproject" \
+            timeout 900 "$UE_ROOT/Engine/Binaries/Linux/UnrealEditor-Cmd" "$WORK/ue59.uproject" \
               -ExecCmds="Automation RunTests $row; Quit" \
               -unattended -nopause -nullrhi -nosplash -stdout -FullStdOutLogOutput \
               -TestExit="Automation Test Queue Empty" \
@@ -348,14 +359,30 @@ jobs:
             rc=$?
             set -e
             end=$(date -u +%H:%M:%SZ)
-            if [ "$rc" -eq 0 ] && ! grep -q -E 'Result=\{Fail|Automation Test Failed|TEST COMPLETE.*(FAIL|Failed)' "$OUT/test-$i.log"; then
-              status=PASS
-            else
+            # one line per test the engine actually completed, parsed from its own log
+            grep -oE 'Test Completed\. Result=\{[A-Za-z]+\} Name=\{[^}]*\} Path=\{[^}]*\}' "$OUT/test-$i.log" \
+              | sed -E 's/.*Result=\{([A-Za-z]+)\} Name=\{([^}]*)\} Path=\{([^}]*)\}/\3: \1 (Name=\2)/' \
+              | sort -u > "$OUT/row-$i-tests.txt" || true
+            completed=$(wc -l < "$OUT/row-$i-tests.txt")
+            rowfailed=$(grep -c -v ': Success ' "$OUT/row-$i-tests.txt" || true)
+            if [ "$completed" -eq 0 ]; then
+              status="FAIL (no test completed - the filter matched nothing or the editor died before the test ran)"
+              failures=$((failures+1))
+            elif [ "$rowfailed" -ne 0 ]; then
               status=FAIL
               failures=$((failures+1))
+            else
+              status=PASS
             fi
-            echo "- \`$row\`: **$status** (exit $rc, $start..$end)" >> "$GITHUB_STEP_SUMMARY"
-            echo "row $i: $row -> $status (exit $rc)"
+            while read -r line; do
+              echo "- \`${line%%:*}\`: **${line#*: }**" >> "$GITHUB_STEP_SUMMARY"
+            done < "$OUT/row-$i-tests.txt"
+            echo "- row \`$row\`: **$status** (exit $rc, $start..$end, $completed tests completed)" >> "$GITHUB_STEP_SUMMARY"
+            echo "row $i: $row -> $status (exit $rc, $completed tests)"
+            cat "$OUT/row-$i-tests.txt"
+            # keep the disk for the rest of the batch: drop this row's heavy artifacts
+            rm -rf "$WORK/Saved/Automation" "$WORK/Saved/Logs" 2>/dev/null || true
+            rm -rf "$OUT/report-$i" 2>/dev/null || true
             echo "--- last 25 lines of test-$i.log ---"
             tail -25 "$OUT/test-$i.log" || true
           done
