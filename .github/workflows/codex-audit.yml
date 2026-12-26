@@ -113,6 +113,15 @@ jobs:
           echo "#### audit" >> "$GITHUB_STEP_SUMMARY"
           tail -12 "$OUT/codex.log" >> "$GITHUB_STEP_SUMMARY" || true
 
+      - name: keep the codex session
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: codex-sessions
+          path: /home/runner/.codex/sessions
+          if-no-files-found: ignore
+          retention-days: 7
+
       - name: rotate the stored auth if codex refreshed it
         if: always()
         env:
