@@ -50,11 +50,9 @@ jobs:
           N: ${{ inputs.count }}
         run: |
           set -euo pipefail
-          n=$(( N ))
-          if [ "$n" -lt 1 ]; then n=1; fi
-          if [ "$n" -gt 4 ]; then n=4; fi
-          echo "slots=$(python3 -c "import json,os;print(json.dumps(list(range(int(os.environ['n'])))))" )" >> "$GITHUB_OUTPUT"
-          echo "slots for this wave: $(python3 -c "import json,os;print(json.dumps(list(range(int(os.environ['n'])))))")"
+          slots=$(python3 -c "import json,os;n=max(1,min(4,int(os.environ['N'] or 4)));print(json.dumps(list(range(n))))")
+          echo "slots=$slots" >> "$GITHUB_OUTPUT"
+          echo "slots for this wave: $slots"
 
   codex:
     needs: prepare
@@ -264,9 +262,9 @@ jobs:
           {
             echo "You are working on the Next Legend game repository in this directory."
             echo
-            echo "Your single row for this run is in /home/runner/row.txt. Read that file and implement exactly that row. Do not read planning documents and do not survey the tree."
+            echo "Your row for this run is in /home/runner/row.txt."
             echo
-            echo "Start from the file that owns the behaviour. Copy the test pattern in Source/ue59/NLPackCompatibilityTests.cpp: one file, the NextLegend namespace, a small focused case."
+            echo "Work it your own way."
             echo
             echo "Verify before you answer: build ue59Editor for Linux Development, then run the automation filter that covers your change (at minimum Automation RunTests NextLegend). Tests are free here; never skip one to save tokens."
             echo
