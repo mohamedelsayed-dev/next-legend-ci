@@ -1,0 +1,220 @@
+name: codex-verify
+
+# Verification wave: takes the branches a writing wave pushed, extracts the engine
+# once, and builds and tests every branch in one job. Nothing is merged.
+
+on:
+  workflow_dispatch:
+    inputs:
+      branches:
+        description: "Branches to verify, one per line or comma separated, e.g. build/wire-a,build/wire-b"
+        required: true
+      tests:
+        description: "Automation filter to run on each branch"
+        required: false
+        default: "NextLegend"
+      max_minutes_per_branch:
+        description: "Wall-clock limit for each branch's build and test"
+        required: false
+        default: "25"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: codex-verify
+  cancel-in-progress: false
+
+env:
+  UE_ROOT: /home/runner/ue
+  WORK: ${{ github.workspace }}/proj
+  OUT: /home/runner/out
+  UE_SKIP_PREFIXES: "Engine/Documentation Engine/DerivedDataCache Engine/Saved Engine/Samples Engine/Content/Movies Templates Samples FeaturePacks"
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 350
+    steps:
+      - name: disk before
+        run: |
+          mkdir -p "$OUT"
+          df -h / | tee "$OUT/disk-before.txt"
+
+      - uses: actions/checkout@v4
+        with:
+          repository: mohamedelsayed-dev/next-legend
+          token: ${{ secrets.CODEX_PUSH_TOKEN }}
+          path: proj
+          fetch-depth: 0
+
+      - name: extract the engine from UE_ZIP_URL
+        env:
+          UE_ZIP_URL: ${{ secrets.UE_ZIP_URL }}
+        run: |
+          set -euo pipefail
+          if [ -z "${UE_ZIP_URL:-}" ]; then
+            echo "::error::UE_ZIP_URL secret is not set"
+            exit 1
+          fi
+          avail=$(df -B1 --output=avail / | tail -1 | tr -d ' ')
+          echo "free before extract: $((avail/1024/1024)) MiB"
+          mkdir -p "$UE_ROOT"
+          python3 - "$UE_ROOT" "$UE_SKIP_PREFIXES" <<'PY'
+          import io, os, sys, time, urllib.request, zipfile
+
+          URL = os.environ["UE_ZIP_URL"]
+          TARGET = sys.argv[1]
+          SKIPS = [p for p in sys.argv[2].split() if p]
+          BLOCK = 32 << 20
+          CACHE = 6
+
+          class RangeReader(io.RawIOBase):
+              """Seekable file-like object over HTTP range requests."""
+
+              def __init__(self, url):
+                  self.url = url
+                  req = urllib.request.Request(url, headers={"Range": "bytes=0-0"})
+                  with urllib.request.urlopen(req, timeout=120) as r:
+                      cr = r.headers.get("Content-Range", "")
+                  if "/" not in cr:
+                      raise SystemExit("no Content-Range from the archive url: %r" % cr)
+                  self.size = int(cr.split("/")[1])
+                  self.pos = 0
+                  self.cache = {}
+                  self.order = []
+                  self.fetched = 0
+
+              def readable(self):
+                  return True
+
+              def seekable(self):
+                  return True
+
+              def tell(self):
+                  return self.pos
+
+              def seek(self, off, whence=0):
+                  if whence == 0:
+                      self.pos = off
+                  elif whence == 1:
+                      self.pos += off
+                  else:
+                      self.pos = self.size + off
+                  return self.pos
+
+              def _block(self, i):
+                  if i in self.cache:
+                      return self.cache[i]
+                  start = i * BLOCK
+                  end = min(start + BLOCK, self.size) - 1
+                  req = urllib.request.Request(
+                      self.url, headers={"Range": "bytes=%d-%d" % (start, end)}
+                  )
+                  with urllib.request.urlopen(req, timeout=600) as r:
+                      data = r.read()
+                  self.fetched += len(data)
+                  if len(self.cache) >= CACHE:
+                      self.cache.pop(self.order.pop(0))
+                  self.cache[i] = data
+                  self.order.append(i)
+                  return data
+
+              def read(self, n=-1):
+                  if n is None or n < 0:
+                      n = self.size - self.pos
+                  if n <= 0 or self.pos >= self.size:
+                      return b""
+                  out = bytearray()
+                  while n > 0 and self.pos < self.size:
+                      i, off = divmod(self.pos, BLOCK)
+                      blk = self._block(i)
+                      take = min(n, len(blk) - off)
+                      if take <= 0:
+                          break
+                      out += blk[off:off + take]
+                      self.pos += take
+                      n -= take
+                  return bytes(out)
+
+              def readinto(self, b):
+                  d = self.read(len(b))
+                  b[:len(d)] = d
+                  return len(d)
+
+          rr = RangeReader(URL)
+          print("archive %d bytes (%.2f GiB)" % (rr.size, rr.size / 2**30), flush=True)
+          zf = zipfile.ZipFile(rr)
+          members = zf.infolist()
+          print("%d members, skipping: %s" % (len(members), " ".join(SKIPS)), flush=True)
+          kept = skipped = 0
+          t0 = time.time()
+          for info in members:
+              if info.is_dir():
+                  continue
+              if any(info.filename.startswith(p) for p in SKIPS):
+                  skipped += 1
+                  continue
+              zf.extract(info, TARGET)
+              mode = (info.external_attr >> 16) & 0o777
+              if mode:
+                  try:
+                      os.chmod(os.path.join(TARGET, info.filename), mode)
+                  except OSError:
+                      pass
+              kept += 1
+              if kept % 2000 == 0:
+                  print(
+                      "%d extracted, %d skipped, %.1f GiB read, %.0fs"
+                      % (kept, skipped, rr.fetched / 2**30, time.time() - t0),
+                      flush=True,
+                  )
+          print(
+              "extract done: %d extracted, %d skipped, %.2f GiB read"
+              % (kept, skipped, rr.fetched / 2**30),
+              flush=True,
+          )
+          PY
+          du -sh "$UE_ROOT" || true
+
+      - name: make disk headroom
+        run: |
+          set -uo pipefail
+          rm -rf /var/lib/systemd/coredump/* 2>/dev/null || true
+          df -h / || true
+
+      - name: build and test every branch
+        env:
+          BRANCHES: ${{ inputs.branches }}
+          FILTER: ${{ inputs.tests }}
+          PER_BRANCH: ${{ inputs.max_minutes_per_branch }}
+        run: |
+          set -uo pipefail
+          ulimit -c 0 || true
+          cd "$WORK"
+          echo "#### verification" >> "$GITHUB_STEP_SUMMARY"
+          echo '```' >> "$GITHUB_STEP_SUMMARY"
+          printf '%s' "$BRANCHES" | tr ', ' '\n\n' | sed '/^$/d' > /tmp/branches.txt
+          while read -r b; do
+            [ -z "$b" ] && continue
+            echo "== $b"
+            git fetch origin "$b" >/dev/null 2>&1 || { echo "row $b: FETCH FAILED" | tee -a "$GITHUB_STEP_SUMMARY"; continue; }
+            git checkout -q -B "verify/${b#build/}" "origin/$b" 2>/dev/null || { echo "row $b: CHECKOUT FAILED" | tee -a "$GITHUB_STEP_SUMMARY"; continue; }
+            git clean -xdf -e Intermediate -e Binaries >/dev/null 2>&1 || true
+            start=$(date +%s)
+            timeout $(( PER_BRANCH * 60 )) "$UE_ROOT/Engine/Build/BatchFiles/Linux/Build.sh" ue59Editor Linux Development -Project="$WORK/ue59.uproject" -WaitMutex -NoHotReload > "$OUT/build_${b//\//_}.log" 2>&1
+            brc=$?
+            if [ "$brc" -ne 0 ]; then
+              echo "row $b: BUILD FAIL (exit $brc)" | tee -a "$GITHUB_STEP_SUMMARY"
+              continue
+            fi
+            timeout 900 "$UE_ROOT/Engine/Binaries/Linux/UnrealEditor-Cmd" "$WORK/ue59.uproject" -unattended -NullRHI -nosound -NoSplash -NoP4 -stdout -FullStdOutLogOutput -ExecCmds="Automation RunTests $FILTER; Quit" -TestExit="Automation Test Queue Empty" > "$OUT/test_${b//\//_}.log" 2>&1
+            trc=$?
+            end=$(date +%s)
+            total=$(grep -c "Test Completed" "$OUT/test_${b//\//_}.log" || true)
+            ok=$(grep "Test Completed" "$OUT/test_${b//\//_}.log" | grep -c "Result={Success}" || true)
+            fail=$(( total - ok ))
+            echo "row $b: total=$total passed=$ok failed=$fail exit=$trc wall=$((end-start))s" | tee -a "$GITHUB_STEP_SUMMARY"
+          done < /tmp/branches.txt
+          echo '```' >> "$GITHUB_STEP_SUMMARY"
+          df -h / >> "$GITHUB_STEP_SUMMARY" || true
