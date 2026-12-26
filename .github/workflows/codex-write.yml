@@ -1,0 +1,141 @@
+name: codex-write
+
+# Writing waves: one row per job, no engine, no build. Codex writes the wiring
+# change and pushes its branch; codex-verify.yml builds and tests the branches
+# afterwards, once, with a single engine download.
+
+on:
+  workflow_dispatch:
+    inputs:
+      start:
+        description: "Zero-based index of the first row to take from the queue"
+        required: true
+        default: "0"
+      count:
+        description: "How many rows to run in parallel (1-20)"
+        required: false
+        default: "20"
+      ref:
+        description: "Branch in next-legend to start from"
+        required: false
+        default: "main"
+      max_minutes:
+        description: "Wall-clock limit for each Codex turn"
+        required: false
+        default: "30"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: codex-write-${{ github.run_id }}
+  cancel-in-progress: false
+
+env:
+  WORK: ${{ github.workspace }}/proj
+  OUT: /home/runner/out
+  CODEX_HOME: /home/runner/.codex
+
+jobs:
+  prepare:
+    runs-on: ubuntu-latest
+    outputs:
+      slots: ${{ steps.set.outputs.slots }}
+    steps:
+      - id: set
+        env:
+          N: ${{ inputs.count }}
+        run: |
+          set -euo pipefail
+          slots=$(python3 -c "import json,os;n=max(1,min(20,int(os.environ['N'] or 20)));print(json.dumps(list(range(n))))")
+          echo "slots=$slots" >> "$GITHUB_OUTPUT"
+          echo "slots: $slots"
+
+  write:
+    needs: prepare
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      max-parallel: 20
+      matrix:
+        slot: ${{ fromJSON(needs.prepare.outputs.slots) }}
+    steps:
+      - name: which row this job takes
+        run: |
+          set -euo pipefail
+          echo "ROW_INDEX=$(( ${{ inputs.start }} + ${{ matrix.slot }} ))" >> "$GITHUB_ENV"
+          mkdir -p "$OUT"
+
+      - uses: actions/checkout@v4
+        with:
+          repository: mohamedelsayed-dev/next-legend
+          token: ${{ secrets.CODEX_PUSH_TOKEN }}
+          path: proj
+          ref: ${{ inputs.ref }}
+          fetch-depth: 0
+
+      - name: read the row and set up git
+        run: |
+          set -euo pipefail
+          cd "$WORK"
+          git config user.name "codex-agent"
+          git config user.email "codex-agent@users.noreply.github.com"
+          git fetch origin codex/queue:refs/remotes/origin/codex/queue
+          git show origin/codex/queue:codex/rows.txt | sed -n "$((ROW_INDEX + 1))p" > /home/runner/row.txt
+          echo "row $ROW_INDEX: $(cat /home/runner/row.txt)"
+
+      - name: install the codex cli
+        run: |
+          set -euo pipefail
+          npm i -g @openai/codex
+          codex --version
+
+      - name: write the codex auth file from the secret
+        env:
+          CODEX_AUTH_JSON: ${{ secrets.CODEX_AUTH_JSON }}
+        run: |
+          set -euo pipefail
+          umask 077
+          if [ -z "${CODEX_AUTH_JSON:-}" ]; then echo "::error::CODEX_AUTH_JSON is not set"; exit 1; fi
+          mkdir -p "$CODEX_HOME"
+          printf '%s' "$CODEX_AUTH_JSON" > "$CODEX_HOME/auth.json"
+
+      - name: run codex
+        env:
+          MAX_MINUTES: ${{ inputs.max_minutes }}
+        run: |
+          set -uo pipefail
+          ulimit -c 0 || true
+          cd "$WORK"
+          {
+            echo "You are working on the Next Legend game repository in this directory."
+            echo
+            echo "Your row for this run is in /home/runner/row.txt."
+            echo
+            echo "There is no Unreal engine in this job and no build is possible here. Write the change only: do not try to build, do not try to run tests, and do not spend time looking for a toolchain. A separate run builds and tests every branch afterwards."
+            echo
+            echo "Work it your own way. Push one build/<short-name> branch off main; never commit to main, never force-push, no pull request. Other Codex jobs are writing other rows at the same time, so touch only what your row needs."
+            echo
+            echo "Answer with at most five lines: the branch, the commit, the diffstat, the call site you wired, and anything you were unsure about."
+          } > /home/runner/brief.txt
+          timeout "$(( MAX_MINUTES * 60 ))" codex exec --dangerously-bypass-approvals-and-sandbox --skip-git-repo-check --verbosity low --no-subagents --no-read-memories --web-search disabled - < /home/runner/brief.txt 2>&1 | tee "$OUT/codex.log"
+          echo "codex finished"
+
+      - name: tokens used this row
+        if: always()
+        run: |
+          set -uo pipefail
+          grep -E "^tokens used" -A1 "$OUT/codex.log" | tail -2 | tee "$OUT/tokens.txt" || true
+          echo "#### row $ROW_INDEX" >> "$GITHUB_STEP_SUMMARY"
+          tail -2 "$OUT/tokens.txt" >> "$GITHUB_STEP_SUMMARY" 2>/dev/null || true
+
+      - name: rotate the stored auth if codex refreshed it
+        if: always() && matrix.slot == 0
+        env:
+          GH_TOKEN: ${{ secrets.CODEX_PUSH_TOKEN }}
+        run: |
+          set -uo pipefail
+          if [ -s "$CODEX_HOME/auth.json" ]; then
+            gh secret set CODEX_AUTH_JSON --repo mohamedelsayed-dev/next-legend-ci < "$CODEX_HOME/auth.json" && echo "auth rotated" || echo "::warning::could not rotate the auth secret"
+          fi
