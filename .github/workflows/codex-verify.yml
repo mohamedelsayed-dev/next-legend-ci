@@ -196,7 +196,8 @@ jobs:
           echo "#### verification" >> "$GITHUB_STEP_SUMMARY"
           echo '```' >> "$GITHUB_STEP_SUMMARY"
           printf '%s' "$BRANCHES" | tr ', ' '\n\n' | sed '/^$/d' > /tmp/branches.txt
-          while read -r b; do
+          mapfile -t BLIST < /tmp/branches.txt
+          for b in "${BLIST[@]}"; do
             [ -z "$b" ] && continue
             echo "== $b"
             git fetch origin "$b" >/dev/null 2>&1 || { echo "row $b: FETCH FAILED" | tee -a "$GITHUB_STEP_SUMMARY"; continue; }
@@ -216,6 +217,6 @@ jobs:
             ok=$(grep "Test Completed" "$OUT/test_${b//\//_}.log" | grep -c "Result={Success}" || true)
             fail=$(( total - ok ))
             echo "row $b: total=$total passed=$ok failed=$fail exit=$trc wall=$((end-start))s" | tee -a "$GITHUB_STEP_SUMMARY"
-          done < /tmp/branches.txt
+          done
           echo '```' >> "$GITHUB_STEP_SUMMARY"
           df -h / >> "$GITHUB_STEP_SUMMARY" || true
