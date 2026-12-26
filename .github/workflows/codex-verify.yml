@@ -190,6 +190,7 @@ jobs:
           PER_BRANCH: ${{ inputs.max_minutes_per_branch }}
         run: |
           set -uo pipefail
+          set +e
           ulimit -c 0 || true
           cd "$WORK"
           echo "#### verification" >> "$GITHUB_STEP_SUMMARY"
