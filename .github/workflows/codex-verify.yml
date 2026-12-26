@@ -208,6 +208,10 @@ jobs:
             brc=$?
             if [ "$brc" -ne 0 ]; then
               echo "row $b: BUILD FAIL (exit $brc)" | tee -a "$GITHUB_STEP_SUMMARY"
+              echo "--- build errors for $b ---" | tee -a "$GITHUB_STEP_SUMMARY"
+              grep -iE "error:|error C[0-9]+|: error" "$OUT/build_${b//\//_}.log" | head -25 | tee -a "$GITHUB_STEP_SUMMARY" || true
+              echo "--- last 15 lines ---" | tee -a "$GITHUB_STEP_SUMMARY"
+              tail -15 "$OUT/build_${b//\//_}.log" | tee -a "$GITHUB_STEP_SUMMARY" || true
               continue
             fi
             timeout 900 "$UE_ROOT/Engine/Binaries/Linux/UnrealEditor-Cmd" "$WORK/ue59.uproject" -unattended -NullRHI -nosound -NoSplash -NoP4 -stdout -FullStdOutLogOutput -ExecCmds="Automation RunTests $FILTER; Quit" -TestExit="Automation Test Queue Empty" > "$OUT/test_${b//\//_}.log" 2>&1
@@ -217,6 +221,10 @@ jobs:
             ok=$(grep "Test Completed" "$OUT/test_${b//\//_}.log" | grep -c "Result={Success}" || true)
             fail=$(( total - ok ))
             echo "row $b: total=$total passed=$ok failed=$fail exit=$trc wall=$((end-start))s" | tee -a "$GITHUB_STEP_SUMMARY"
+            if [ "$fail" -gt 0 ]; then
+              echo "--- failing tests for $b ---" | tee -a "$GITHUB_STEP_SUMMARY"
+              grep "Test Completed" "$OUT/test_${b//\//_}.log" | grep -v "Result={Success}" | head -15 | tee -a "$GITHUB_STEP_SUMMARY" || true
+            fi
           done
           echo '```' >> "$GITHUB_STEP_SUMMARY"
           df -h / >> "$GITHUB_STEP_SUMMARY" || true
