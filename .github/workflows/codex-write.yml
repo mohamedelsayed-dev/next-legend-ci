@@ -122,7 +122,7 @@ jobs:
             echo
             echo "Answer in at most five lines: the branch, the commit, the diffstat, and anything you were unsure about."
           } > /home/runner/brief.txt
-          timeout "$(( MAX_MINUTES * 60 ))" codex exec --dangerously-bypass-approvals-and-sandbox --skip-git-repo-check --model gpt-6.3-astra --effort ultra --verbosity low --no-subagents --no-read-memories --web-search disabled - < /home/runner/brief.txt 2>&1 | tee "$OUT/codex.log"
+          timeout "$(( MAX_MINUTES * 60 ))" codex exec --dangerously-bypass-approvals-and-sandbox --skip-git-repo-check --model gpt-6.3-astra --effort low --verbosity low --no-subagents --no-read-memories --web-search disabled - < /home/runner/brief.txt 2>&1 | tee "$OUT/codex.log"
           echo "codex finished"
 
       - name: tokens used this row
