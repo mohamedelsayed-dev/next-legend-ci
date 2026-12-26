@@ -28,7 +28,7 @@ env:
   WORK: ${{ github.workspace }}/proj
   OUT: /home/runner/out
   # same skip list the coach26-build engine extract uses
-  UE_SKIP_PREFIXES: "Engine/Documentation Engine/Extras Engine/DerivedDataCache Engine/Intermediate Engine/Saved Engine/Samples Engine/Content/Movies Templates Samples FeaturePacks"
+  UE_SKIP_PREFIXES: "Engine/Documentation Engine/DerivedDataCache Engine/Intermediate Engine/Saved Engine/Samples Engine/Content/Movies Templates Samples FeaturePacks"
   DEFAULT_TEST: NextLegend.Full.Advantage.Benefit
 
 jobs:
@@ -247,6 +247,24 @@ jobs:
           echo '```' >> "$GITHUB_STEP_SUMMARY"
           grep -E 'MISSING|clang|ld.lld|GiB|G ' "$OUT/toolchain.txt" >> "$GITHUB_STEP_SUMMARY" || true
           echo '```' >> "$GITHUB_STEP_SUMMARY"
+
+      - name: bundled toolchain preflight
+        run: |
+          set -uo pipefail
+          {
+            echo "== Linux SDKs under Engine/Extras"
+            ls -1 "$UE_ROOT/Engine/Extras/ThirdPartyNotUE/SDKs/HostLinux/Linux_x64" 2>/dev/null || echo "no HostLinux SDK directory"
+            echo "== clang binaries"
+            find "$UE_ROOT/Engine/Extras/ThirdPartyNotUE" -maxdepth 6 -type f -name 'clang' 2>/dev/null | head -5
+          } | tee "$OUT/sdk-preflight.txt"
+          echo "#### bundled toolchain" >> "$GITHUB_STEP_SUMMARY"
+          echo '```' >> "$GITHUB_STEP_SUMMARY"
+          head -20 "$OUT/sdk-preflight.txt" >> "$GITHUB_STEP_SUMMARY"
+          echo '```' >> "$GITHUB_STEP_SUMMARY"
+          if ! ls "$UE_ROOT/Engine/Extras/ThirdPartyNotUE/SDKs/HostLinux/Linux_x64" >/dev/null 2>&1; then
+            echo "::error::no bundled Linux SDK in the engine tree; the build cannot pass SDK validation"
+            exit 1
+          fi
 
       - name: build the project editor target
         run: |
