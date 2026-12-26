@@ -223,12 +223,24 @@ jobs:
           PY
           du -sh "$UE_ROOT" || true
 
+      - name: make disk headroom
+        run: |
+          set -uo pipefail
+          df -h / || true
+          rm -rf /var/lib/systemd/coredump/* 2>/dev/null || true
+          rm -rf "$WORK"/Saved/ShaderDebugInfo "$WORK"/Saved/Logs "$WORK"/Saved/Crashes 2>/dev/null || true
+          rm -rf /home/runner/.config/Epic/UnrealBuildTool/Trace* 2>/dev/null || true
+          rm -rf /home/runner/.cache/UnrealBuildAccelerator 2>/dev/null || true
+          find /tmp -maxdepth 1 -name '*.log' -size +50M -delete 2>/dev/null || true
+          df -h / || true
+
       - name: run codex
         env:
           TASK: ${{ inputs.task }}
           MAX_MINUTES: ${{ inputs.max_minutes }}
         run: |
           set -uo pipefail
+          ulimit -c 0 || true
           cd "$WORK"
           {
             echo "You are working on the Next Legend game repository in this directory."
@@ -240,6 +252,8 @@ jobs:
             echo "Rules that hold for every run: one build/<batch> branch off main per batch, push it, never commit to main, never force-push, no pull requests. Verify your own work: build the editor target and run the automation tests your change touches, and say in your final message what you built, what you verified and how, what you could not verify and why, and the branch you pushed."
             echo
             echo "The Unreal engine is installed at ${UE_ROOT} and must not be modified. The project is the current directory."
+            echo
+            echo "Disk is tight: the runner has 145G and the engine plus a build leaves a few gigabytes. Take at most two rows this run, build with -nodebuginfo if space gets short, delete core dumps and stale caches as you go, and never let the disk fill."
           } > /home/runner/brief.txt
           timeout "$(( MAX_MINUTES * 60 ))" codex exec --dangerously-bypass-approvals-and-sandbox --skip-git-repo-check - < /home/runner/brief.txt 2>&1 | tee "$OUT/codex.log"
           echo "codex finished"
