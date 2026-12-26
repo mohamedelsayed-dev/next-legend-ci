@@ -1,0 +1,127 @@
+name: codex-merge
+
+# Merge lane: takes a list of build/* branches, merges them into one integration
+# branch in the order given, resolves conflicts by hand, and pushes the result.
+# Nothing goes into main here. A separate verify run builds and tests the merged
+# tree, and only a green merged tree is merged into main.
+
+on:
+  workflow_dispatch:
+    inputs:
+      branches:
+        description: "Branches to merge, comma separated, in merge order"
+        required: true
+      base:
+        description: "Branch to start from"
+        required: false
+        default: "main"
+      merge_branch:
+        description: "Branch the merged result is pushed to"
+        required: false
+        default: "build/merge-1"
+      max_minutes:
+        description: "Wall-clock limit for the Codex turn"
+        required: false
+        default: "60"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: codex-merge-${{ inputs.merge_branch }}
+  cancel-in-progress: false
+
+env:
+  WORK: ${{ github.workspace }}/proj
+  OUT: /home/runner/out
+  CODEX_HOME: /home/runner/.codex
+
+jobs:
+  merge:
+    runs-on: ubuntu-latest
+    timeout-minutes: 150
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: mohamedelsayed-dev/next-legend
+          token: ${{ secrets.CODEX_PUSH_TOKEN }}
+          path: proj
+          ref: ${{ inputs.base }}
+          fetch-depth: 0
+
+      - name: prepare the integration branch
+        run: |
+          set -euo pipefail
+          cd "$WORK"
+          git config user.name "codex-agent"
+          git config user.email "codex-agent@users.noreply.github.com"
+          git fetch origin '+refs/heads/*:refs/remotes/origin/*' --prune
+          git checkout -B "${{ inputs.merge_branch }}"
+          echo "base: $(git rev-parse --short HEAD)"
+          mkdir -p "$OUT"
+
+      - name: install the codex cli
+        run: |
+          set -euo pipefail
+          npm i -g @openai/codex
+          codex --version
+
+      - name: write the codex auth file from the secret
+        env:
+          CODEX_AUTH_JSON: ${{ secrets.CODEX_AUTH_JSON }}
+        run: |
+          set -euo pipefail
+          umask 077
+          if [ -z "${CODEX_AUTH_JSON:-}" ]; then echo "::error::CODEX_AUTH_JSON is not set"; exit 1; fi
+          mkdir -p "$CODEX_HOME"
+          printf '%s' "$CODEX_AUTH_JSON" > "$CODEX_HOME/auth.json"
+
+      - name: merge with codex
+        env:
+          BRANCHES: ${{ inputs.branches }}
+          MAX_MINUTES: ${{ inputs.max_minutes }}
+          MERGE_BRANCH: ${{ inputs.merge_branch }}
+        run: |
+          set -uo pipefail
+          ulimit -c 0 || true
+          cd "$WORK"
+          {
+            echo "You are merging finished work into one integration branch in this checkout of the Next Legend repository."
+            echo
+            echo "Merge these branches, in this order, into the branch checked out now, which is $MERGE_BRANCH:"
+            printf '%s\n' "$BRANCHES" | tr ',' '\n' | sed '/^$/d' | sed 's/^ *//' | while read -r b; do echo "- origin/$b"; done
+            echo
+            echo "Merge one at a time, in that order, and commit each merge. Where two branches change the same code, resolve the conflict by hand so that both behaviours survive: read both sides, keep both intents, and never take one side wholesale. Never discard a branch's work to make a conflict go away. If two branches genuinely cannot both be true, keep both behaviours behind a clear condition and say so in your answer."
+            echo
+            echo "Rails: this is branch $MERGE_BRANCH only; nothing into main, never force-push, no pull request. Do not run the engine or the automation suite - a separate run builds and tests the merged tree. Leave the tree committed and clean when you finish."
+            echo
+            echo "Answer in at most eight lines: each branch merged, the files you had to resolve by hand, and anything you could not reconcile."
+          } > /home/runner/brief.txt
+          timeout "$(( MAX_MINUTES * 60 ))" codex exec --dangerously-bypass-approvals-and-sandbox --skip-git-repo-check --model gpt-6.3-astra --effort low --verbosity low --no-subagents --no-read-memories --web-search disabled - < /home/runner/brief.txt 2>&1 | tee "$OUT/codex.log"
+          echo "codex finished"
+
+      - name: push the merged branch
+        run: |
+          set -euo pipefail
+          cd "$WORK"
+          git status --short | head -20
+          git log --oneline -8
+          git push origin "HEAD:refs/heads/${{ inputs.merge_branch }}"
+
+      - name: tokens used
+        if: always()
+        run: |
+          set -uo pipefail
+          grep -E "^tokens used" -A1 "$OUT/codex.log" | tail -2 | tee -a "$GITHUB_STEP_SUMMARY" || true
+          echo "#### merge ${{ inputs.merge_branch }}" >> "$GITHUB_STEP_SUMMARY"
+          tail -14 "$OUT/codex.log" >> "$GITHUB_STEP_SUMMARY" || true
+
+      - name: rotate the stored auth if codex refreshed it
+        if: always()
+        env:
+          GH_TOKEN: ${{ secrets.CODEX_PUSH_TOKEN }}
+        run: |
+          set -uo pipefail
+          if [ -s "$CODEX_HOME/auth.json" ]; then
+            gh secret set CODEX_AUTH_JSON --repo mohamedelsayed-dev/next-legend-ci < "$CODEX_HOME/auth.json" && echo "auth rotated" || echo "::warning::could not rotate the auth secret"
+          fi
