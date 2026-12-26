@@ -1,18 +1,17 @@
 name: codex
 
-# Runs the Codex CLI inside this job with the subscription auth held in the
-# CODEX_AUTH_JSON secret. The auth file is written to ~/.codex/auth.json at run
-# time, is never echoed, and is rotated back into the secret when Codex refreshes
-# it. The brief comes from the HANDOVER_MD secret, so nothing about the work
-# appears in this public repository.
+# Runs the Codex CLI in this job with the subscription auth held in CODEX_AUTH_JSON.
+# Each run is given one row (ROW_MD) and a test pattern, not the whole plan, to keep
+# token use down. The auth file is written at run time, never echoed, and rotated back
+# into the secret when Codex refreshes it.
 
 on:
   workflow_dispatch:
     inputs:
-      task:
-        description: "One line telling Codex which part of the handover to work this run"
-        required: true
-        default: "Work the first outstanding not-built row, end to end."
+      full_brief:
+        description: "true to also write the whole handover document for this run"
+        required: false
+        default: "false"
       ref:
         description: "Branch in next-legend to start from"
         required: false
@@ -20,7 +19,7 @@ on:
       max_minutes:
         description: "Wall-clock limit for the Codex turn"
         required: false
-        default: "75"
+        default: "90"
 
 permissions:
   contents: read
@@ -84,15 +83,25 @@ jobs:
           print("auth loaded for account", t.get("account_id"), "with", sorted(t.keys()))
           PY
 
-      - name: write the brief from the secret
+      - name: write this run's row
+        env:
+          ROW_MD: ${{ secrets.ROW_MD }}
+        run: |
+          set -euo pipefail
+          umask 077
+          if [ -z "${ROW_MD:-}" ]; then echo "::error::ROW_MD is not set"; exit 1; fi
+          printf '%s' "$ROW_MD" > /home/runner/row.md
+          echo "row: $(wc -c < /home/runner/row.md) bytes"
+
+      - name: write the full handover when asked
+        if: ${{ inputs.full_brief == 'true' }}
         env:
           HANDOVER_MD: ${{ secrets.HANDOVER_MD }}
         run: |
           set -euo pipefail
           umask 077
-          if [ -z "${HANDOVER_MD:-}" ]; then echo "::error::HANDOVER_MD is not set"; exit 1; fi
-          printf '%s' "$HANDOVER_MD" > /home/runner/handover.md
-          echo "brief: $(wc -c < /home/runner/handover.md) bytes"
+          printf '%s' "${HANDOVER_MD:-}" > /home/runner/handover.md
+          echo "handover: $(wc -c < /home/runner/handover.md) bytes"
 
       - name: extract the engine from UE_ZIP_URL
         env:
@@ -236,7 +245,7 @@ jobs:
 
       - name: run codex
         env:
-          TASK: ${{ inputs.task }}
+          FULL: ${{ inputs.full_brief }}
           MAX_MINUTES: ${{ inputs.max_minutes }}
         run: |
           set -uo pipefail
@@ -245,18 +254,32 @@ jobs:
           {
             echo "You are working on the Next Legend game repository in this directory."
             echo
-            echo "The handover document is at /home/runner/handover.md. Read it first: it says what is done, the 40 rows that are not built, the 165 that are built but not wired, where the work lives, and how a batch is proved."
+            echo "Your single row for this run is in /home/runner/row.md. Read that file and implement exactly that row. Do not read other planning documents."
+            if [ "${FULL:-false}" = "true" ] && [ -s /home/runner/handover.md ]; then
+              echo
+              echo "The wider handover document is at /home/runner/handover.md for context this run only."
+            fi
             echo
-            echo "This run's task: ${TASK}"
+            echo "Start from the file that owns the behaviour, not from a survey of the tree. Copy the test pattern in Source/ue59/NLPackCompatibilityTests.cpp: one file, the NextLegend namespace, a small focused case."
             echo
-            echo "Rules that hold for every run: one build/<batch> branch off main per batch, push it, never commit to main, never force-push, no pull requests. Verify your own work: build the editor target and run the automation tests your change touches, and say in your final message what you built, what you verified and how, what you could not verify and why, and the branch you pushed."
+            echo "Verify before you answer: build ue59Editor for Linux Development, then run the automation filter that covers your change (at minimum Automation RunTests NextLegend). Tests are free here; never skip one to save tokens."
             echo
-            echo "The Unreal engine is installed at ${UE_ROOT} and must not be modified. The project is the current directory."
+            echo "Push one build/<short-name> branch off main. Never commit to main, never force-push, no pull request."
             echo
-            echo "Disk is tight: the runner has 145G and the engine plus a build leaves a few gigabytes. Take at most two rows this run, build with -nodebuginfo if space gets short, delete core dumps and stale caches as you go, and never let the disk fill."
+            echo "Disk is tight: 145G runner, the engine plus a build leaves about 4G. Delete core dumps and stale caches as you go, and build with -nodebuginfo if space gets short."
+            echo
+            echo "Answer with at most five lines and nothing else: the branch, the commit, the diffstat, the test result line, and anything you could not verify. No explanation, no plan, no restating the row."
           } > /home/runner/brief.txt
-          timeout "$(( MAX_MINUTES * 60 ))" codex exec --dangerously-bypass-approvals-and-sandbox --skip-git-repo-check - < /home/runner/brief.txt 2>&1 | tee "$OUT/codex.log"
+          timeout "$(( MAX_MINUTES * 60 ))" codex exec --dangerously-bypass-approvals-and-sandbox --skip-git-repo-check --verbosity low --no-subagents --no-read-memories --web-search disabled - < /home/runner/brief.txt 2>&1 | tee "$OUT/codex.log"
           echo "codex finished"
+
+      - name: tokens used this run
+        if: always()
+        run: |
+          set -uo pipefail
+          grep -E "^tokens used" -A1 "$OUT/codex.log" | tail -2 | tee "$OUT/tokens.txt" || true
+          echo "#### tokens" >> "$GITHUB_STEP_SUMMARY"
+          tail -2 "$OUT/tokens.txt" >> "$GITHUB_STEP_SUMMARY" 2>/dev/null || true
 
       - name: rotate the stored auth if codex refreshed it
         if: always()
