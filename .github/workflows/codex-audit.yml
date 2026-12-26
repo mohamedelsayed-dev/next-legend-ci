@@ -1,0 +1,120 @@
+name: codex-audit
+
+# Completeness audit: Codex reads the two source documents and compares them with
+# the whole project - main plus every build/* branch that is not merged yet - and
+# pushes one report branch. No engine, no build, nothing merged.
+
+on:
+  workflow_dispatch:
+    inputs:
+      max_minutes:
+        description: "Wall-clock limit for the Codex turn"
+        required: false
+        default: "90"
+      report_branch:
+        description: "Branch the report is pushed to"
+        required: false
+        default: "build/completeness-audit"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: codex-audit-${{ github.run_id }}
+  cancel-in-progress: false
+
+env:
+  WORK: ${{ github.workspace }}/proj
+  OUT: /home/runner/out
+  CODEX_HOME: /home/runner/.codex
+  AUDIT: /home/runner/audit
+
+jobs:
+  audit:
+    runs-on: ubuntu-latest
+    timeout-minutes: 150
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: mohamedelsayed-dev/next-legend
+          token: ${{ secrets.CODEX_PUSH_TOKEN }}
+          path: proj
+          ref: main
+          fetch-depth: 0
+
+      - name: fetch every branch and the audit inputs
+        run: |
+          set -euo pipefail
+          cd "$WORK"
+          git config user.name "codex-agent"
+          git config user.email "codex-agent@users.noreply.github.com"
+          git fetch origin '+refs/heads/*:refs/remotes/origin/*' --prune
+          mkdir -p "$AUDIT"
+          for f in master-prompt.txt phase0-plan.txt branches.txt; do
+            git show "origin/codex/queue:codex/audit/$f" > "$AUDIT/$f"
+          done
+          wc -c "$AUDIT"/*
+          echo "build branches on origin: $(git branch -r | grep -c 'origin/build/')"
+
+      - name: install the codex cli
+        run: |
+          set -euo pipefail
+          npm i -g @openai/codex
+          codex --version
+
+      - name: write the codex auth file from the secret
+        env:
+          CODEX_AUTH_JSON: ${{ secrets.CODEX_AUTH_JSON }}
+        run: |
+          set -euo pipefail
+          umask 077
+          if [ -z "${CODEX_AUTH_JSON:-}" ]; then echo "::error::CODEX_AUTH_JSON is not set"; exit 1; fi
+          mkdir -p "$CODEX_HOME"
+          printf '%s' "$CODEX_AUTH_JSON" > "$CODEX_HOME/auth.json"
+
+      - name: run codex
+        env:
+          MAX_MINUTES: ${{ inputs.max_minutes }}
+          REPORT_BRANCH: ${{ inputs.report_branch }}
+        run: |
+          set -uo pipefail
+          ulimit -c 0 || true
+          cd "$WORK"
+          {
+            echo "You are auditing the Next Legend game repository in this directory against its two source documents."
+            echo
+            echo "The documents are plain text:"
+            echo "- $AUDIT/master-prompt.txt is the master prompt, the brief the game was commissioned from."
+            echo "- $AUDIT/phase0-plan.txt is the Phase 0 production plan the owner approved."
+            echo
+            echo "The project is main plus the build/* branches on origin, which are not merged yet. They are all fetched into this clone as origin/build/<name>, and the full list is in $AUDIT/branches.txt. Work that exists only on those branches counts as part of the project: read it with git log, git diff main...origin/build/<name>, and git show origin/build/<name>:<path>."
+            echo
+            echo "Produce one report at docs/audit/completeness-audit.md, in exactly these three parts:"
+            echo "1. Requirements. Every requirement the two documents set, each marked satisfied, partly satisfied, or missing, with one line saying what in the project satisfies it - a file, class, system or the branch that carries it - or what is absent. Count the branch work as part of the project."
+            echo "2. Still missing. A short plain list of what is not there yet. No padding, no restating requirements that are already met."
+            echo "3. Cannot verify without running the game. A short honest list of what cannot be judged from source alone - visuals, frames, feel, device behaviour, audio - named as a gap, not counted as done."
+            echo
+            echo "Rails: one new branch $REPORT_BRANCH off main, nothing into main, never force-push, no pull request. Commit the report and push that branch. This job has no engine and cannot run the game."
+            echo
+            echo "Answer in at most five lines: the branch, the commit, the three counts (satisfied, partly satisfied, missing), and what you could not verify."
+          } > /home/runner/brief.txt
+          timeout "$(( MAX_MINUTES * 60 ))" codex exec --dangerously-bypass-approvals-and-sandbox --skip-git-repo-check --model gpt-6.3-astra --effort low --verbosity low --no-subagents --no-read-memories --web-search disabled - < /home/runner/brief.txt 2>&1 | tee "$OUT/codex.log"
+          echo "codex finished"
+
+      - name: tokens used
+        if: always()
+        run: |
+          set -uo pipefail
+          grep -E "^tokens used" -A1 "$OUT/codex.log" | tail -2 | tee "$OUT/tokens.txt" || true
+          echo "#### audit" >> "$GITHUB_STEP_SUMMARY"
+          tail -12 "$OUT/codex.log" >> "$GITHUB_STEP_SUMMARY" || true
+
+      - name: rotate the stored auth if codex refreshed it
+        if: always()
+        env:
+          GH_TOKEN: ${{ secrets.CODEX_PUSH_TOKEN }}
+        run: |
+          set -uo pipefail
+          if [ -s "$CODEX_HOME/auth.json" ]; then
+            gh secret set CODEX_AUTH_JSON --repo mohamedelsayed-dev/next-legend-ci < "$CODEX_HOME/auth.json" && echo "auth rotated" || echo "::warning::could not rotate the auth secret"
+          fi
