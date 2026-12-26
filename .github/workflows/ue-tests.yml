@@ -20,6 +20,10 @@ on:
         description: "Rows to run, one per line or comma separated. A row may be an exact test path or a prefix filter such as NextLegend.Gameplay. Empty means ci/ue-tests.txt from the project, then the single default row."
         required: false
         default: ""
+      ref:
+        description: "Branch or ref in next-legend to run. Empty means main."
+        required: false
+        default: "main"
 
 permissions:
   contents: read
@@ -74,6 +78,7 @@ jobs:
           repository: mohamedelsayed-dev/next-legend
           token: ${{ secrets.REPO_TOKEN }}
           path: proj
+          ref: ${{ inputs.ref }}
           fetch-depth: 1
 
       - name: record the committed source this run works from
