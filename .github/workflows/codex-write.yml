@@ -114,11 +114,13 @@ jobs:
             echo
             echo "Your row for this run is in /home/runner/row.txt."
             echo
-            echo "There is no Unreal engine in this job and no build is possible here. Write the change only: do not try to build, do not try to run tests, and do not spend time looking for a toolchain. A separate run builds and tests every branch afterwards."
+            echo "Goal: make that row true in the game."
             echo
-            echo "Work it your own way. Push one build/<short-name> branch off main; never commit to main, never force-push, no pull request. Other Codex jobs are writing other rows at the same time, so touch only what your row needs."
+            echo "Rails: your own build/<short-name> branch off main, nothing into main, never force-push, no pull request. Push the branch when you are done. Other Codex jobs are working other rows at the same time."
             echo
-            echo "Answer with at most five lines: the branch, the commit, the diffstat, the call site you wired, and anything you were unsure about."
+            echo "This job has no engine and cannot build; a separate run proves every branch afterwards."
+            echo
+            echo "Answer in at most five lines: the branch, the commit, the diffstat, and anything you were unsure about."
           } > /home/runner/brief.txt
           timeout "$(( MAX_MINUTES * 60 ))" codex exec --dangerously-bypass-approvals-and-sandbox --skip-git-repo-check --verbosity low --no-subagents --no-read-memories --web-search disabled - < /home/runner/brief.txt 2>&1 | tee "$OUT/codex.log"
           echo "codex finished"
