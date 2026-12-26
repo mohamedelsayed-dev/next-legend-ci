@@ -1,0 +1,270 @@
+name: codex
+
+# Runs the Codex CLI inside this job with the subscription auth held in the
+# CODEX_AUTH_JSON secret. The auth file is written to ~/.codex/auth.json at run
+# time, is never echoed, and is rotated back into the secret when Codex refreshes
+# it. The brief comes from the HANDOVER_MD secret, so nothing about the work
+# appears in this public repository.
+
+on:
+  workflow_dispatch:
+    inputs:
+      task:
+        description: "One line telling Codex which part of the handover to work this run"
+        required: true
+        default: "Work the first outstanding not-built row, end to end."
+      ref:
+        description: "Branch in next-legend to start from"
+        required: false
+        default: "main"
+      max_minutes:
+        description: "Wall-clock limit for the Codex turn"
+        required: false
+        default: "75"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: codex
+  cancel-in-progress: false
+
+env:
+  UE_ROOT: /home/runner/ue
+  WORK: ${{ github.workspace }}/proj
+  OUT: /home/runner/out
+  CODEX_HOME: /home/runner/.codex
+  UE_SKIP_PREFIXES: "Engine/Documentation Engine/DerivedDataCache Engine/Saved Engine/Samples Engine/Content/Movies Templates Samples FeaturePacks"
+
+jobs:
+  codex:
+    runs-on: ubuntu-latest
+    timeout-minutes: 300
+    steps:
+      - name: disk before
+        run: |
+          mkdir -p "$OUT"
+          df -h / | tee "$OUT/disk-before.txt"
+
+      - uses: actions/checkout@v4
+        with:
+          repository: mohamedelsayed-dev/next-legend
+          token: ${{ secrets.CODEX_PUSH_TOKEN }}
+          path: proj
+          ref: ${{ inputs.ref }}
+          fetch-depth: 0
+
+      - name: git identity for pushes
+        run: |
+          set -euo pipefail
+          cd "$WORK"
+          git config user.name "codex-agent"
+          git config user.email "codex-agent@users.noreply.github.com"
+          echo "starting from $(git rev-parse HEAD)"
+
+      - name: install the codex cli
+        run: |
+          set -euo pipefail
+          npm i -g @openai/codex
+          codex --version
+
+      - name: write the codex auth file from the secret
+        env:
+          CODEX_AUTH_JSON: ${{ secrets.CODEX_AUTH_JSON }}
+        run: |
+          set -euo pipefail
+          umask 077
+          if [ -z "${CODEX_AUTH_JSON:-}" ]; then echo "::error::CODEX_AUTH_JSON is not set"; exit 1; fi
+          mkdir -p "$CODEX_HOME"
+          printf '%s' "$CODEX_AUTH_JSON" > "$CODEX_HOME/auth.json"
+          python3 - <<'PY'
+          import json, os
+          d = json.load(open(os.path.join(os.environ["CODEX_HOME"], "auth.json")))
+          t = d.get("tokens", {})
+          print("auth loaded for account", t.get("account_id"), "with", sorted(t.keys()))
+          PY
+
+      - name: write the brief from the secret
+        env:
+          HANDOVER_MD: ${{ secrets.HANDOVER_MD }}
+        run: |
+          set -euo pipefail
+          umask 077
+          if [ -z "${HANDOVER_MD:-}" ]; then echo "::error::HANDOVER_MD is not set"; exit 1; fi
+          printf '%s' "$HANDOVER_MD" > /home/runner/handover.md
+          echo "brief: $(wc -c < /home/runner/handover.md) bytes"
+
+      - name: extract the engine from UE_ZIP_URL
+        env:
+          UE_ZIP_URL: ${{ secrets.UE_ZIP_URL }}
+        run: |
+          set -euo pipefail
+          if [ -z "${UE_ZIP_URL:-}" ]; then
+            echo "::error::UE_ZIP_URL secret is not set"
+            exit 1
+          fi
+          avail=$(df -B1 --output=avail / | tail -1 | tr -d ' ')
+          echo "free before extract: $((avail/1024/1024)) MiB"
+          mkdir -p "$UE_ROOT"
+          python3 - "$UE_ROOT" "$UE_SKIP_PREFIXES" <<'PY'
+          import io, os, sys, time, urllib.request, zipfile
+
+          URL = os.environ["UE_ZIP_URL"]
+          TARGET = sys.argv[1]
+          SKIPS = [p for p in sys.argv[2].split() if p]
+          BLOCK = 32 << 20
+          CACHE = 6
+
+          class RangeReader(io.RawIOBase):
+              """Seekable file-like object over HTTP range requests."""
+
+              def __init__(self, url):
+                  self.url = url
+                  req = urllib.request.Request(url, headers={"Range": "bytes=0-0"})
+                  with urllib.request.urlopen(req, timeout=120) as r:
+                      cr = r.headers.get("Content-Range", "")
+                  if "/" not in cr:
+                      raise SystemExit("no Content-Range from the archive url: %r" % cr)
+                  self.size = int(cr.split("/")[1])
+                  self.pos = 0
+                  self.cache = {}
+                  self.order = []
+                  self.fetched = 0
+
+              def readable(self):
+                  return True
+
+              def seekable(self):
+                  return True
+
+              def tell(self):
+                  return self.pos
+
+              def seek(self, off, whence=0):
+                  if whence == 0:
+                      self.pos = off
+                  elif whence == 1:
+                      self.pos += off
+                  else:
+                      self.pos = self.size + off
+                  return self.pos
+
+              def _block(self, i):
+                  if i in self.cache:
+                      return self.cache[i]
+                  start = i * BLOCK
+                  end = min(start + BLOCK, self.size) - 1
+                  req = urllib.request.Request(
+                      self.url, headers={"Range": "bytes=%d-%d" % (start, end)}
+                  )
+                  with urllib.request.urlopen(req, timeout=600) as r:
+                      data = r.read()
+                  self.fetched += len(data)
+                  if len(self.cache) >= CACHE:
+                      self.cache.pop(self.order.pop(0))
+                  self.cache[i] = data
+                  self.order.append(i)
+                  return data
+
+              def read(self, n=-1):
+                  if n is None or n < 0:
+                      n = self.size - self.pos
+                  if n <= 0 or self.pos >= self.size:
+                      return b""
+                  out = bytearray()
+                  while n > 0 and self.pos < self.size:
+                      i, off = divmod(self.pos, BLOCK)
+                      blk = self._block(i)
+                      take = min(n, len(blk) - off)
+                      if take <= 0:
+                          break
+                      out += blk[off:off + take]
+                      self.pos += take
+                      n -= take
+                  return bytes(out)
+
+              def readinto(self, b):
+                  d = self.read(len(b))
+                  b[:len(d)] = d
+                  return len(d)
+
+          rr = RangeReader(URL)
+          print("archive %d bytes (%.2f GiB)" % (rr.size, rr.size / 2**30), flush=True)
+          zf = zipfile.ZipFile(rr)
+          members = zf.infolist()
+          print("%d members, skipping: %s" % (len(members), " ".join(SKIPS)), flush=True)
+          kept = skipped = 0
+          t0 = time.time()
+          for info in members:
+              if info.is_dir():
+                  continue
+              if any(info.filename.startswith(p) for p in SKIPS):
+                  skipped += 1
+                  continue
+              zf.extract(info, TARGET)
+              mode = (info.external_attr >> 16) & 0o777
+              if mode:
+                  try:
+                      os.chmod(os.path.join(TARGET, info.filename), mode)
+                  except OSError:
+                      pass
+              kept += 1
+              if kept % 2000 == 0:
+                  print(
+                      "%d extracted, %d skipped, %.1f GiB read, %.0fs"
+                      % (kept, skipped, rr.fetched / 2**30, time.time() - t0),
+                      flush=True,
+                  )
+          print(
+              "extract done: %d extracted, %d skipped, %.2f GiB read"
+              % (kept, skipped, rr.fetched / 2**30),
+              flush=True,
+          )
+          PY
+          du -sh "$UE_ROOT" || true
+
+      - name: run codex
+        env:
+          TASK: ${{ inputs.task }}
+          MAX_MINUTES: ${{ inputs.max_minutes }}
+        run: |
+          set -uo pipefail
+          cd "$WORK"
+          {
+            echo "You are working on the Next Legend game repository in this directory."
+            echo
+            echo "The handover document is at /home/runner/handover.md. Read it first: it says what is done, the 40 rows that are not built, the 165 that are built but not wired, where the work lives, and how a batch is proved."
+            echo
+            echo "This run's task: ${TASK}"
+            echo
+            echo "Rules that hold for every run: one build/<batch> branch off main per batch, push it, never commit to main, never force-push, no pull requests. Verify your own work: build the editor target and run the automation tests your change touches, and say in your final message what you built, what you verified and how, what you could not verify and why, and the branch you pushed."
+            echo
+            echo "The Unreal engine is installed at ${UE_ROOT} and must not be modified. The project is the current directory."
+          } > /home/runner/brief.txt
+          timeout "$(( MAX_MINUTES * 60 ))" codex exec --dangerously-bypass-approvals-and-sandbox --skip-git-repo-check - < /home/runner/brief.txt 2>&1 | tee "$OUT/codex.log"
+          echo "codex finished"
+
+      - name: rotate the stored auth if codex refreshed it
+        if: always()
+        env:
+          GH_TOKEN: ${{ secrets.CODEX_PUSH_TOKEN }}
+        run: |
+          set -uo pipefail
+          if [ -s "$CODEX_HOME/auth.json" ]; then
+            if gh secret set CODEX_AUTH_JSON --repo mohamedelsayed-dev/next-legend-ci --body-file "$CODEX_HOME/auth.json"; then
+              echo "auth secret rotated for the next run"
+            else
+              echo "::warning::could not rotate the auth secret"
+            fi
+          fi
+
+      - name: what the run left behind
+        if: always()
+        run: |
+          set -uo pipefail
+          cd "$WORK" || exit 0
+          echo "#### branches on origin" >> "$GITHUB_STEP_SUMMARY"
+          echo '```' >> "$GITHUB_STEP_SUMMARY"
+          git for-each-ref --format='%(refname:short) %(objectname:short)' refs/remotes/origin | grep -E 'build/' | tail -5 >> "$GITHUB_STEP_SUMMARY" || true
+          echo '```' >> "$GITHUB_STEP_SUMMARY"
+          git log --oneline -5 >> "$GITHUB_STEP_SUMMARY" || true
