@@ -40,7 +40,9 @@ jobs:
           AUTH: ${{ secrets.CODEX_AUTH_JSON }}
         run: |
           cd proj || exit 1
-          echo "ref: $(git rev-parse --short HEAD) $(git log -1 --format=%s)"
-          echo '```'
-          bash -c "$CMD" 2>&1 | head -400
-          echo '```'
+          {
+            echo "ref: $(git rev-parse --short HEAD) $(git log -1 --format=%s)"
+            echo '```'
+            bash -c "$CMD" 2>&1 | head -400
+            echo '```'
+          } | tee -a "$GITHUB_STEP_SUMMARY"
