@@ -1,0 +1,151 @@
+name: faces-build
+
+# Build lane: Codex consumes the extracted face tree produced by faces-download
+# and does the building. It never touches the network for the pack; the tree is
+# already there. It runs crosswalk.py, batch.py and check.py, and commits only
+# the faces that pass the gate to one branch of next-legend.
+
+on:
+  workflow_dispatch:
+    inputs:
+      run_id:
+        description: "Run id of faces-download that holds the artifact"
+        required: true
+      artifact_name:
+        description: "Artifact name from that run"
+        required: false
+        default: "faces-pack"
+      branch:
+        description: "Branch in next-legend to commit to"
+        required: false
+        default: "faces/tools"
+      max_minutes:
+        description: "Wall-clock limit for the Codex turn"
+        required: false
+        default: "90"
+
+permissions:
+  contents: read
+  actions: read
+
+env:
+  WORK: ${{ github.workspace }}/proj
+  OUT: /home/runner/out
+  CODEX_HOME: /home/runner/.codex
+  FACES: /home/runner/faces
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 180
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: mohamedelsayed-dev/next-legend
+          token: ${{ secrets.CODEX_PUSH_TOKEN }}
+          path: proj
+          ref: ${{ inputs.branch }}
+          fetch-depth: 0
+
+      - name: fetch the extracted face tree
+        uses: dawidd6/action-download-artifact@v6
+        with:
+          github_token: ${{ secrets.CODEX_PUSH_TOKEN }}
+          repo: mohamedelsayed-dev/next-legend-ci
+          workflow: faces-download.yml
+          run_id: ${{ inputs.run_id }}
+          name: ${{ inputs.artifact_name }}
+          path: /home/runner/faces
+          if_no_artifact_found: fail
+
+      - name: inventory the tree
+        run: |
+          set -euo pipefail
+          mkdir -p "$OUT"
+          du -sh "$FACES" || true
+          find "$FACES" -maxdepth 2 -type d | head -20
+          echo "fmdl count: $(find "$FACES" -iname '*.fmdl' | wc -l)"
+          find "$FACES" -iname '*.fmdl' | head -3
+
+      - name: prepare the branch
+        run: |
+          set -euo pipefail
+          cd "$WORK"
+          git config user.name "codex-agent"
+          git config user.email "codex-agent@users.noreply.github.com"
+          git checkout -B "${{ inputs.branch }}"
+          echo "tip: $(git rev-parse --short HEAD)"
+
+      - name: install the codex cli
+        run: |
+          set -euo pipefail
+          npm i -g @openai/codex
+          codex --version
+
+      - name: write the codex auth file from the secret
+        env:
+          CODEX_AUTH_JSON: ${{ secrets.CODEX_AUTH_JSON }}
+        run: |
+          set -euo pipefail
+          umask 077
+          if [ -z "${CODEX_AUTH_JSON:-}" ]; then echo "::error::CODEX_AUTH_JSON is not set"; exit 1; fi
+          mkdir -p "$CODEX_HOME"
+          printf '%s' "$CODEX_AUTH_JSON" > "$CODEX_HOME/auth.json"
+
+      - name: build the faces with codex
+        env:
+          TASK: ${{ inputs.task }}
+          MAX_MINUTES: ${{ inputs.max_minutes }}
+          BRANCH: ${{ inputs.branch }}
+        run: |
+          set -uo pipefail
+          ulimit -c 0 || true
+          cd "$WORK"
+          {
+            printf '%s\n' "${TASK:-Build every catalog player's face from the extracted pack tree.}"
+            echo
+            echo "You are working in a checkout of the Next Legend repository on branch $BRANCH."
+            echo "The face pack is already downloaded, unrarred and extracted for you at $FACES. Do not download anything; do not touch sharemods or any website."
+            echo
+            echo "Tools already on this branch, all proved:"
+            echo "- Tools/faces/crosswalk.py builds the player to face-id crosswalk."
+            echo "- Tools/faces/batch.py --crosswalk <csv> --tree <dir> --out <dir> builds each face to glTF plus base.png."
+            echo "- Tools/faces/check.py --manifest <csv> --fmdl-dir <dir> is the gate; a face that fails it does not get committed."
+            echo "- Tools/faces/cpk.py and fpk.py read CPK and Fox Package containers if the tree still holds containers."
+            echo
+            echo "Rules:"
+            echo "- Real faces only, from the pack tree at $FACES. Never invent, generate or stand in a face. A generated face is a failure."
+            echo "- Commit only faces that pass check.py, into Content/NextLegend/Faces/Built/, one folder per player, and update manifest.csv."
+            echo "- One commit per batch of faces that pass. Say the built and failed counts in each commit message."
+            echo "- Leave the tree committed and clean. Push is done by the next step."
+            echo
+            echo "Answer in at most ten lines: how many faces the tree holds, how many players you built, how many passed the gate, how many failed, and anything you could not do."
+          } > /home/runner/brief.txt
+          timeout "$(( MAX_MINUTES * 60 ))" codex exec --dangerously-bypass-approvals-and-sandbox --skip-git-repo-check --model gpt-6.3-astra --effort medium --verbosity low --no-subagents --no-read-memories --web-search disabled - < /home/runner/brief.txt 2>&1 | tee "$OUT/codex.log"
+          echo "codex finished"
+
+      - name: push the built branch
+        run: |
+          set -euo pipefail
+          cd "$WORK"
+          git status --short | head -20
+          git log --oneline -5
+          git push origin "HEAD:refs/heads/${{ inputs.branch }}"
+
+      - name: tokens used
+        if: always()
+        run: |
+          set -uo pipefail
+          grep -E "^tokens used" -A1 "$OUT/codex.log" | tail -2 | tee -a "$GITHUB_STEP_SUMMARY" || true
+          echo "#### faces build ${{ inputs.branch }}" >> "$GITHUB_STEP_SUMMARY"
+          tail -25 "$OUT/codex.log" >> "$GITHUB_STEP_SUMMARY" || true
+
+      - name: rotate the stored auth if codex refreshed it
+        if: always()
+        env:
+          GH_TOKEN: ${{ secrets.CODEX_PUSH_TOKEN }}
+        run: |
+          set -uo pipefail
+          if [ -s "$CODEX_HOME/auth.json" ]; then
+            gh secret set CODEX_AUTH_JSON --repo mohamedelsayed-dev/next-legend-ci < "$CODEX_HOME/auth.json" && echo "auth rotated" || echo "::warning::could not rotate the auth secret"
+          fi
