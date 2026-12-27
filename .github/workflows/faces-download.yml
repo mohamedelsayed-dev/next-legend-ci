@@ -1,0 +1,121 @@
+name: faces-download
+
+# Download lane: no Codex, no model. Resolves the ShareMods pages with the
+# proved curl_cffi route, pulls each archive, unrars it, extracts every CRIWARE
+# CPK with Tools/faces/cpk.py, and uploads the extracted face tree as an
+# artifact. The build lane consumes that artifact and does the building.
+
+on:
+  workflow_dispatch:
+    inputs:
+      sharemods:
+        description: "ShareMods page URLs, one per line"
+        required: true
+        default: |
+          https://sharemods.com/9scwb6fx2c4r/FACEPACK_V.3.3.rar.html
+          https://sharemods.com/0pvcgf8c6ukd/faces2627up3.rar.html
+      artifact_name:
+        description: "Artifact name for the extracted face tree"
+        required: false
+        default: "faces-pack"
+
+permissions:
+  contents: read
+
+jobs:
+  download:
+    runs-on: ubuntu-latest
+    timeout-minutes: 180
+    env:
+      WORK: ${{ github.workspace }}/proj
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: mohamedelsayed-dev/next-legend
+          token: ${{ secrets.CODEX_PUSH_TOKEN }}
+          path: proj
+          ref: faces/tools
+
+      - name: install the downloader and unrar
+        run: |
+          set -euo pipefail
+          python3 -m pip install --quiet curl_cffi
+          curl -fsSL -o /tmp/rar.tgz https://www.rarlab.com/rar/rarlinux-x64-712.tar.gz
+          mkdir -p /opt/rar
+          tar -xzf /tmp/rar.tgz -C /opt/rar --strip-components=1
+          sudo ln -sf /opt/rar/unrar /usr/local/bin/unrar
+          unrar | head -2
+
+      - name: resolve the sharemods pages
+        env:
+          SHAREMODS: ${{ inputs.sharemods }}
+        run: |
+          set -euo pipefail
+          mkdir -p /home/runner/pack
+          printf '%s\n' "$SHAREMODS" | grep -oE 'https://sharemods\.com/[^ ]+\.html' > /home/runner/pack/pages.txt
+          cat /home/runner/pack/pages.txt
+          python3 - <<'PY'
+          import re, time
+          from curl_cffi import requests as cr
+          pages = [l.strip() for l in open("/home/runner/pack/pages.txt") if l.strip()]
+          out = open("/home/runner/pack/direct.txt", "w")
+          for sm in pages:
+              s = cr.Session(impersonate="chrome")
+              r = s.get(sm, timeout=60)
+              m = re.search(r'<form name="F1"[^>]*>(.*?)</form>', r.text, re.S)
+              if not m:
+                  print("no form on", sm, r.status_code)
+                  continue
+              fields = dict(re.findall(r'<input type="hidden" name="([^"]+)" value="([^"]*)"', m.group(1)))
+              time.sleep(4)
+              r2 = s.post(sm, data=fields, timeout=90, headers={"Referer": sm})
+              u = re.findall(r'(https://dn\d*\.sharemods\.com[^"\s<>]+)', r2.text)
+              if not u:
+                  print("no link on", sm, r2.status_code)
+                  continue
+              print("resolved", sm, "to", u[0][:80])
+              out.write(u[0] + "\n")
+          out.close()
+          PY
+          wc -l /home/runner/pack/direct.txt
+
+      - name: download the archives
+        run: |
+          set -euo pipefail
+          cd /home/runner/pack
+          while read -r u; do
+            echo "downloading $u"
+            curl -fL --retry 3 --retry-delay 5 --max-time 5400 -O -J "$u" || echo "failed: $u"
+          done < direct.txt
+          ls -l
+
+      - name: unrar
+        run: |
+          set -euo pipefail
+          mkdir -p /home/runner/pack/x
+          for f in /home/runner/pack/*.rar; do
+            [ -e "$f" ] || continue
+            echo "== $f"
+            unrar x -o+ -idq "$f" /home/runner/pack/x/ || echo "unrar failed: $f"
+          done
+          du -sh /home/runner/pack/x
+          find /home/runner/pack/x \( -iname '*.cpk' -o -iname '*.fpk' \) | head -40
+
+      - name: extract the face trees
+        run: |
+          set -euo pipefail
+          mkdir -p /home/runner/faces
+          find /home/runner/pack/x -iname '*.cpk' | while read -r c; do
+            echo "== $c"
+            python3 "$WORK/Tools/faces/cpk.py" list "$c" | head -5 || true
+            python3 "$WORK/Tools/faces/cpk.py" extract "$c" /home/runner/faces || echo "extract failed: $c"
+          done
+          du -sh /home/runner/faces
+          ls /home/runner/faces | head -20
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ inputs.artifact_name }}
+          path: /home/runner/faces
+          retention-days: 5
+          compression-level: 0
