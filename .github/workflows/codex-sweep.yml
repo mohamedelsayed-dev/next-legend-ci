@@ -2,7 +2,9 @@ name: codex-sweep
 
 # One run takes every remaining row from the review, in order. One commit per row,
 # each row's audit line changed in its own commit, and the branch is pushed after
-# every row so a timeout at row 60 leaves rows 1-59 on the branch.
+# every row so a timeout at row 60 leaves rows 1-59 on the branch. A rejected push
+# is rebased and retried, and a row that still cannot push is named and skipped
+# rather than ending the run.
 
 on:
   workflow_dispatch:
@@ -83,7 +85,8 @@ jobs:
           for ROW in "${LIST[@]}"; do
             ROW="$(echo "$ROW" | tr -d '[:space:]')"
             [ -z "$ROW" ] && continue
-            if git log --oneline -400 | grep -qE "^[0-9a-f]+ ${ROW} "; then
+            git pull --rebase --autostash origin "$BRANCH" >/dev/null 2>&1 || echo "::warning::pull before row $ROW did not apply cleanly"
+            if git log --oneline -500 | grep -qE "^[0-9a-f]+ ${ROW}[ :]"; then
               echo "::notice::row $ROW already has a commit on $BRANCH, skipping"
               continue
             fi
@@ -104,8 +107,17 @@ jobs:
               git commit -m "$ROW $(git diff --cached --name-only | head -1) audit and code for row $ROW" || true
             fi
             if [ -n "$(git rev-list "origin/$BRANCH..HEAD" 2>/dev/null)" ]; then
-              git push origin "HEAD:refs/heads/$BRANCH" || { echo "::error::push failed at row $ROW"; exit 1; }
-              echo "::notice::pushed row $ROW as $(git rev-parse --short HEAD)"
+              if git push origin "HEAD:refs/heads/$BRANCH"; then
+                echo "::notice::pushed row $ROW as $(git rev-parse --short HEAD)"
+              else
+                echo "::warning::push rejected at row $ROW, rebasing and retrying"
+                git pull --rebase --autostash origin "$BRANCH" || echo "::warning::rebase after rejection failed for row $ROW"
+                if git push origin "HEAD:refs/heads/$BRANCH"; then
+                  echo "::notice::pushed row $ROW as $(git rev-parse --short HEAD) after rebase"
+                else
+                  echo "::warning::row $ROW could not be pushed and is being left for the next run"
+                fi
+              fi
             else
               echo "::notice::row $ROW produced no commit"
             fi
