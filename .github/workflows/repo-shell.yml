@@ -31,7 +31,7 @@ jobs:
           token: ${{ secrets.CODEX_PUSH_TOKEN }}
           path: proj
           ref: ${{ inputs.ref }}
-          fetch-depth: 1
+          fetch-depth: 0
 
       - name: run command
         if: always()
