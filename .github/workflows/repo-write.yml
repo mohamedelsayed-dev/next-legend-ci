@@ -1,8 +1,9 @@
 name: repo-write
 
-# Writes one file in this repository from a base64 blob, commits it on main and
-# pushes. Used when the web editor mangles whitespace. Content is passed base64
-# so no indentation or newline is lost in transit.
+# Writes one file in this repository, commits it on main and pushes.
+# Content comes from one of: b64 (base64 blob), src_url (fetched), and then an
+# optional py or sed edit runs on it. Base64 is used because the web editor and
+# markdown fetch both lose whitespace, which breaks YAML indentation.
 
 on:
   workflow_dispatch:
@@ -11,8 +12,17 @@ on:
         description: "Repository-relative path to write"
         required: true
       b64:
-        description: "File content, base64 (single line)"
-        required: true
+        description: "File content, base64 (single line). Optional if src_url is set."
+        required: false
+        default: ""
+      src_url:
+        description: "Raw URL to fetch the file from. Optional if b64 is set."
+        required: false
+        default: ""
+      py:
+        description: "Optional python edit. Runs with P=path, PYCODE in env; use open(P).read() and write it back."
+        required: false
+        default: ""
       message:
         description: "Commit message"
         required: true
@@ -32,14 +42,26 @@ jobs:
         env:
           P: ${{ inputs.path }}
           B: ${{ inputs.b64 }}
+          U: ${{ inputs.src_url }}
+          PYCODE: ${{ inputs.py }}
           M: ${{ inputs.message }}
         run: |
           set -euo pipefail
-          printf '%s' "$B" | base64 -d > "$P"
+          if [ -n "$U" ]; then
+            curl -sSfL "$U" -o "$P"
+            echo "fetched from $U"
+          else
+            printf '%s' "$B" | base64 -d > "$P"
+            echo "decoded base64 into $P"
+          fi
+          if [ -n "$PYCODE" ]; then
+            python3 -c "$PYCODE"
+            echo "python edit applied"
+          fi
+          wc -l "$P"
           git config user.name "codex-agent"
           git config user.email "codex-agent@users.noreply.github.com"
           git add "$P"
           git commit -m "$M"
           git push
-          echo "wrote $P"
           git log -1 --stat --oneline
