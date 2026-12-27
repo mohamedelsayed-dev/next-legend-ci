@@ -1,0 +1,124 @@
+name: codex-fix
+
+# Repair lane: takes one brief, runs the Codex CLI against a single branch of
+# next-legend, and pushes the result back to that same branch. Nothing goes into
+# main here, no pull request, no force-push. A separate verify run builds and
+# tests the branch afterwards.
+
+on:
+  workflow_dispatch:
+    inputs:
+      branch:
+        description: "Branch in next-legend to repair and push back to"
+        required: true
+        default: "build/merge-all"
+      task:
+        description: "The brief Codex works from (the failure and the rules)"
+        required: true
+      max_minutes:
+        description: "Wall-clock limit for the Codex turn"
+        required: false
+        default: "45"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: codex-fix-${{ inputs.branch }}
+  cancel-in-progress: false
+
+env:
+  WORK: ${{ github.workspace }}/proj
+  OUT: /home/runner/out
+  CODEX_HOME: /home/runner/.codex
+
+jobs:
+  fix:
+    runs-on: ubuntu-latest
+    timeout-minutes: 150
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: mohamedelsayed-dev/next-legend
+          token: ${{ secrets.CODEX_PUSH_TOKEN }}
+          path: proj
+          ref: ${{ inputs.branch }}
+          fetch-depth: 0
+
+      - name: prepare the branch
+        run: |
+          set -euo pipefail
+          cd "$WORK"
+          git config user.name "codex-agent"
+          git config user.email "codex-agent@users.noreply.github.com"
+          git checkout -B "${{ inputs.branch }}"
+          echo "tip: $(git rev-parse --short HEAD)"
+          mkdir -p "$OUT"
+
+      - name: install the codex cli
+        run: |
+          set -euo pipefail
+          npm i -g @openai/codex
+          codex --version
+
+      - name: write the codex auth file from the secret
+        env:
+          CODEX_AUTH_JSON: ${{ secrets.CODEX_AUTH_JSON }}
+        run: |
+          set -euo pipefail
+          umask 077
+          if [ -z "${CODEX_AUTH_JSON:-}" ]; then echo "::error::CODEX_AUTH_JSON is not set"; exit 1; fi
+          mkdir -p "$CODEX_HOME"
+          printf '%s' "$CODEX_AUTH_JSON" > "$CODEX_HOME/auth.json"
+
+      - name: repair with codex
+        env:
+          TASK: ${{ inputs.task }}
+          MAX_MINUTES: ${{ inputs.max_minutes }}
+          BRANCH: ${{ inputs.branch }}
+        run: |
+          set -uo pipefail
+          ulimit -c 0 || true
+          cd "$WORK"
+          {
+            printf '%s\n' "$TASK"
+            echo
+            echo "You are working in a checkout of the Next Legend repository on branch $BRANCH."
+            echo
+            echo "Rules:"
+            echo "- Make the smallest set of edits that removes every compile error below."
+            echo "- Keep both behaviours. Where two branches disagree, do not delete one side to silence the compiler: reconcile them so both intents survive, behind a clear condition if they genuinely cannot both be true, and say what you chose in your answer."
+            echo "- Do not reformat, rename or refactor anything outside the errors."
+            echo "- Do not run the engine or the automation suite; there is no engine in this job. Reason from the code."
+            echo "- Leave the tree committed and clean. Push is done by the next step."
+            echo
+            echo "Answer in at most ten lines: each file you touched, what you changed, and which side you chose for every disagreement."
+          } > /home/runner/brief.txt
+          timeout "$(( MAX_MINUTES * 60 ))" codex exec --dangerously-bypass-approvals-and-sandbox --skip-git-repo-check --model gpt-6.3-astra --effort medium --verbosity low --no-subagents --no-read-memories --web-search disabled - < /home/runner/brief.txt 2>&1 | tee "$OUT/codex.log"
+          echo "codex finished"
+
+      - name: push the repaired branch
+        run: |
+          set -euo pipefail
+          cd "$WORK"
+          git status --short | head -20
+          git log --oneline -5
+          git push origin "HEAD:refs/heads/${{ inputs.branch }}"
+
+      - name: tokens used
+        if: always()
+        run: |
+          set -uo pipefail
+          grep -E "^tokens used" -A1 "$OUT/codex.log" | tail -2 | tee -a "$GITHUB_STEP_SUMMARY" || true
+          echo "#### repair ${{ inputs.branch }}" >> "$GITHUB_STEP_SUMMARY"
+          tail -20 "$OUT/codex.log" >> "$GITHUB_STEP_SUMMARY" || true
+
+      - name: rotate the stored auth if codex refreshed it
+        if: always()
+        env:
+          GH_TOKEN: ${{ secrets.CODEX_PUSH_TOKEN }}
+        run: |
+          set -uo pipefail
+          if [ -s "$CODEX_HOME/auth.json" ]; then
+            gh secret set CODEX_AUTH_JSON --repo mohamedelsayed-dev/next-legend-ci < "$CODEX_HOME/auth.json" && echo "auth rotated" || echo "::warning::could not rotate the auth secret"
+          fi
