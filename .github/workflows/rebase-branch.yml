@@ -2,6 +2,7 @@ name: branch-rebase
 
 # Rebuilds a branch on a new base, keeping only the commits named, so a branch cut
 # from an old main can drop duplicate row commits instead of replaying them.
+# A cherry-pick that conflicts is aborted and reported, not forced through.
 
 on:
   workflow_dispatch:
@@ -24,7 +25,7 @@ permissions:
 jobs:
   rebuild:
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
         with:
@@ -35,18 +36,30 @@ jobs:
           fetch-depth: 0
 
       - name: rebuild the branch on the new base
+        env:
+          KEEP: ${{ inputs.keep }}
         run: |
-          set -euo pipefail
+          set -uo pipefail
           cd proj
           git config user.name "codex-agent"
           git config user.email "codex-agent@users.noreply.github.com"
           git fetch origin "${{ inputs.branch }}"
           echo "old tip: $(git rev-parse --short origin/${{ inputs.branch }})"
           git checkout -B "${{ inputs.branch }}" "origin/${{ inputs.onto }}"
-          for sha in ${{ inputs.keep }}; do
+          SKIPPED=""
+          for sha in $KEEP; do
             echo "== cherry-pick $sha"
-            git cherry-pick -x "$sha"
+            if git cherry-pick -x "$sha"; then
+              echo "picked $sha"
+            else
+              git cherry-pick --abort || true
+              echo "SKIPPED $sha (conflict)"
+              SKIPPED="$SKIPPED $sha"
+            fi
           done
           echo "new tip: $(git rev-parse --short HEAD)"
-          git log --oneline -8
+          git log --oneline -25
+          echo "#### skipped on conflict" >> "$GITHUB_STEP_SUMMARY"
+          echo "$SKIPPED" >> "$GITHUB_STEP_SUMMARY"
+          test -f COMPLETENESS-AUDIT.md && echo "audit file present: $(wc -c < COMPLETENESS-AUDIT.md) bytes" || echo "AUDIT FILE MISSING"
           git push --force-with-lease origin "${{ inputs.branch }}"
