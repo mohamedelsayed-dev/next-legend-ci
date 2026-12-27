@@ -1,0 +1,43 @@
+name: repo-shell
+
+# Runs one shell command inside a fresh clone of the private game repo and prints
+# its output into the job summary. Read-only: no branch, no push, no commits.
+
+on:
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: "Ref to check out"
+        required: true
+        default: "build/completeness-audit"
+      cmd:
+        description: "Shell command to run at the repo root"
+        required: true
+
+permissions:
+  contents: read
+
+jobs:
+  run:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: checkout
+        uses: actions/checkout@v4
+        with:
+          repository: mohamedelsayed-dev/next-legend
+          token: ${{ secrets.CODEX_PUSH_TOKEN }}
+          path: proj
+          ref: ${{ inputs.ref }}
+          fetch-depth: 1
+
+      - name: run command
+        if: always()
+        env:
+          CMD: ${{ inputs.cmd }}
+        run: |
+          cd proj || exit 1
+          echo "ref: $(git rev-parse --short HEAD) $(git log -1 --format=%s)"
+          echo '```'
+          bash -c "$CMD" 2>&1 | head -400
+          echo '```'
