@@ -1,0 +1,37 @@
+name: branch-reset
+
+# Points a branch at an existing commit, used to undo a bad rewrite.
+
+on:
+  workflow_dispatch:
+    inputs:
+      branch:
+        description: "Branch to move"
+        required: true
+      sha:
+        description: "Commit the branch should point at"
+        required: true
+
+permissions:
+  contents: read
+
+jobs:
+  reset:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: mohamedelsayed-dev/next-legend
+          token: ${{ secrets.CODEX_PUSH_TOKEN }}
+          path: proj
+          fetch-depth: 0
+      - name: move the branch
+        run: |
+          set -euo pipefail
+          cd proj
+          git fetch origin
+          git cat-file -t "${{ inputs.sha }}"
+          git log --oneline -3 "${{ inputs.sha }}"
+          git push --force origin "${{ inputs.sha }}:refs/heads/${{ inputs.branch }}"
+          echo "branch ${{ inputs.branch }} now at ${{ inputs.sha }}"
