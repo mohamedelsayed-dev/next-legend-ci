@@ -1,0 +1,112 @@
+name: faces-torrent
+
+# Torrent lane: pulls one facepack2627 CPK out of the Football Life 2026
+# torrent with piece-hash verification, extracts it with Tools/faces/cpk.py,
+# and uploads the extracted face tree. One CPK per run, because a runner has
+# about 14 GB of disk and each CPK is 6.2 GB.
+
+on:
+  workflow_dispatch:
+    inputs:
+      part:
+        description: "Which CPK to fetch: fa1, fa2, fa3, fa4, fa5 or fa6"
+        required: true
+        default: "fa1"
+      magnet:
+        description: "Magnet URI"
+        required: true
+        default: "magnet:?xt=urn:btih:0456e11e42f57367f6ea3d9170c09563f1721e3c&dn=Football%20Life%202026"
+      max_minutes:
+        description: "Wall-clock limit for the transfer"
+        required: false
+        default: "300"
+
+permissions:
+  contents: read
+
+env:
+  WORK: ${{ github.workspace }}/proj
+  OUT: /home/runner/out
+  DL: /home/runner/dl
+
+jobs:
+  fetch:
+    runs-on: ubuntu-latest
+    timeout-minutes: 350
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: mohamedelsayed-dev/next-legend
+          token: ${{ secrets.CODEX_PUSH_TOKEN }}
+          path: proj
+          ref: faces/tools
+
+      - name: install libtorrent
+        run: |
+          set -euo pipefail
+          mkdir -p "$OUT" "$DL"
+          python3 -m pip install --quiet libtorrent
+          python3 -c "import libtorrent as lt; print('libtorrent', lt.__version__)"
+
+      - name: fetch the cpk from the swarm
+        env:
+          MAGNET: ${{ inputs.magnet }}
+          PART: ${{ inputs.part }}
+          MAX_MINUTES: ${{ inputs.max_minutes }}
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import libtorrent as lt, os, time
+          mag=os.environ["MAGNET"]; part=os.environ["PART"]; limit=int(os.environ["MAX_MINUTES"])*60
+          ses=lt.session({"listen_interfaces":"0.0.0.0:6881","enable_dht":True,"enable_lsd":True})
+          atp=lt.parse_magnet_uri(mag); atp.save_path=os.environ["DL"]
+          atp.storage_mode=lt.storage_mode_t.storage_mode_sparse
+          h=ses.add_torrent(atp)
+          t0=time.time()
+          while not h.status().has_metadata:
+              if time.time()-t0>600: raise SystemExit("no metadata after 10 minutes")
+              time.sleep(3)
+          ti=h.torrent_file()
+          names=[ti.file_at(i).path for i in range(ti.num_files())]
+          target=[i for i,n in enumerate(names) if "facepack2627" in n and part in n]
+          print("target files:", [(names[i], round(ti.file_at(i).size/1e9,2)) for i in target], flush=True)
+          if not target: raise SystemExit("no file matching %s" % part)
+          h.prioritize_files([1 if i in target else 0 for i in range(len(names))])
+          print("selected %d of %d files" % (len(target), len(names)), flush=True)
+          last=0
+          while True:
+              st=h.status()
+              if st.total_wanted and st.total_done>=st.total_wanted:
+                  print("COMPLETE", flush=True); break
+              if time.time()-t0>limit: raise SystemExit("time limit reached with %.2f of %.2f GB" % (st.total_done/1e9, st.total_wanted/1e9))
+              if time.time()-last>30:
+                  last=time.time()
+                  print("t=%ds peers=%d seeds=%d done=%.2f/%.2fGB rate=%.2fMB/s" % (int(time.time()-t0), st.num_peers, st.num_seeds, st.total_done/1e9, st.total_wanted/1e9, st.download_rate/1e6), flush=True)
+              time.sleep(5)
+          PY
+          ls -lR "$DL" | head -30
+          du -sh "$DL" | tee -a "$GITHUB_STEP_SUMMARY"
+
+      - name: extract the cpk
+        run: |
+          set -euo pipefail
+          mkdir -p /home/runner/faces
+          found=0
+          while read -r c; do
+            found=1
+            echo "== $c"
+            python3 "$WORK/Tools/faces/cpk.py" list "$c" | head -5
+            python3 "$WORK/Tools/faces/cpk.py" extract "$c" /home/runner/faces
+          done < <(find "$DL" -iname '*.cpk')
+          if [ "$found" -eq 0 ]; then echo "::error::no cpk after transfer"; exit 1; fi
+          n=$(find /home/runner/faces -iname '*.fmdl' | wc -l)
+          echo "fmdl files: $n" >> "$GITHUB_STEP_SUMMARY"
+          du -sh /home/runner/faces >> "$GITHUB_STEP_SUMMARY"
+          if [ "$n" -lt 1 ]; then echo "::error::face tree is empty"; exit 1; fi
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: faces-${{ inputs.part }}
+          path: /home/runner/faces
+          retention-days: 5
+          compression-level: 0
