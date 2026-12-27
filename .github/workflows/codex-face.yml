@@ -156,12 +156,13 @@ jobs:
           cd "$WORK" || exit 0
           git config user.name "codex-agent"
           git config user.email "codex-agent@users.noreply.github.com"
-          if git ls-remote --exit-code --heads origin "$WORK_BRANCH" >/dev/null 2>&1; then
-            COUNT="$(git rev-list --count "origin/$WORK_BRANCH..HEAD")"
-            echo "commits ahead of origin/$WORK_BRANCH: $COUNT"
+          git fetch --quiet origin "$WORK_BRANCH" 2>/dev/null || true
+          if git rev-parse --verify -q FETCH_HEAD >/dev/null 2>&1; then
+            COUNT="$(git rev-list --count FETCH_HEAD..HEAD 2>/dev/null || echo 0)"
+            echo "commits ahead of the remote branch: $COUNT"
             if [ "$COUNT" = "0" ]; then echo "::notice::nothing new on $WORK_BRANCH"; exit 0; fi
           else
-            echo "origin/$WORK_BRANCH does not exist yet; pushing HEAD"
+            echo "no remote branch yet; pushing HEAD"
           fi
           if git push -u origin "HEAD:refs/heads/$WORK_BRANCH"; then
             echo "::notice::pushed to $WORK_BRANCH, tip $(git rev-parse --short HEAD)"
