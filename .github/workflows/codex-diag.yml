@@ -1,0 +1,81 @@
+name: codex-diag
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CODEX_HOME: /home/runner/.codex
+
+jobs:
+  diag:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: install the codex cli
+        run: |
+          set -euo pipefail
+          npm i -g @openai/codex
+          codex --version | tee -a "$GITHUB_STEP_SUMMARY"
+
+      - name: write the auth file from the secret
+        env:
+          CODEX_AUTH_JSON: ${{ secrets.CODEX_AUTH_JSON }}
+        run: |
+          set -euo pipefail
+          mkdir -p "$CODEX_HOME"
+          printf '%s' "$CODEX_AUTH_JSON" > "$CODEX_HOME/auth.json"
+          echo "auth.json bytes: $(wc -c < "$CODEX_HOME/auth.json")" >> "$GITHUB_STEP_SUMMARY"
+          echo "any other codex dirs:" >> "$GITHUB_STEP_SUMMARY"
+          ls -la "$CODEX_HOME" >> "$GITHUB_STEP_SUMMARY" || true
+          ls -la "$HOME/.config/codex" >> "$GITHUB_STEP_SUMMARY" 2>/dev/null || true
+
+      - name: identity from the token claims
+        run: |
+          python3 - <<'PY' >> "$GITHUB_STEP_SUMMARY"
+          import json, base64
+          d = json.load(open('/home/runner/.codex/auth.json'))
+          tok = (d.get('tokens') or {}).get('id_token') or ''
+          q = tok.split('.')[1] if tok.count('.') >= 1 else ''
+          c = json.loads(base64.urlsafe_b64decode(q + '=' * (-len(q) % 4))) if q else {}
+          a = c.get('https://api.openai.com/auth') or {}
+          print('')
+          print('## token claims')
+          print(f"- email: {c.get('email')}")
+          print(f"- plan: {a.get('chatgpt_plan_type')}")
+          print(f"- account_id: {a.get('chatgpt_account_id')}")
+          print(f"- org: {a.get('organization_id')}")
+          print(f"- auth_mode: {d.get('auth_mode')}")
+          print(f"- last_refresh: {d.get('last_refresh')}")
+          print(f"- all claim keys: {sorted(c.keys())}")
+          PY
+
+      - name: identity the cli reports
+        run: |
+          set -uo pipefail
+          {
+            echo ""
+            echo "## codex login status"
+            echo '```'
+            codex login status 2>&1 || true
+            echo '```'
+            echo ""
+            echo "## codex whoami / config probes"
+            echo '```'
+            codex --help 2>&1 | sed -n '1,40p' || true
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: one tiny model call and its exact error
+        run: |
+          set -uo pipefail
+          printf '%s\n' "Reply with the single word OK." > /home/runner/tiny.txt
+          {
+            echo ""
+            echo "## one tiny codex exec call"
+            echo '```'
+            timeout 180 codex exec --dangerously-bypass-approvals-and-sandbox --skip-git-repo-check --model gpt-6.3-astra --effort low --verbosity low --no-subagents --no-read-memories --web-search disabled - < /home/runner/tiny.txt 2>&1 || echo "exit status: $?"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
