@@ -123,17 +123,22 @@ jobs:
           cd "$WORK" || exit 0
           git config user.name "codex-agent"
           git config user.email "codex-agent@users.noreply.github.com"
-          COUNT="$(git rev-list --count "origin/$GROUP_BRANCH..HEAD" 2>/dev/null || echo 0)"
-          echo "commits to push on $GROUP_BRANCH: $COUNT"
-          if [ "$COUNT" = "0" ]; then echo "::notice::no new commits on $GROUP_BRANCH"; exit 0; fi
+          if git ls-remote --exit-code --heads origin "$GROUP_BRANCH" >/dev/null 2>&1; then
+            COUNT="$(git rev-list --count "origin/$GROUP_BRANCH..HEAD")"
+            echo "commits ahead of origin/$GROUP_BRANCH: $COUNT"
+            if [ "$COUNT" = "0" ]; then echo "::notice::nothing new on $GROUP_BRANCH"; exit 0; fi
+          else
+            COUNT="$(git rev-list --count HEAD)"
+            echo "origin/$GROUP_BRANCH does not exist yet; HEAD has $COUNT commits"
+          fi
           if git push -u origin "HEAD:refs/heads/$GROUP_BRANCH"; then
-            echo "::notice::pushed $COUNT commits to $GROUP_BRANCH, tip $(git rev-parse --short HEAD)"
+            echo "::notice::pushed to $GROUP_BRANCH, tip $(git rev-parse --short HEAD)"
             exit 0
           fi
           echo "::warning::push rejected on $GROUP_BRANCH, rebasing onto origin/$GROUP_BRANCH and retrying once"
           git pull --rebase --autostash origin "$GROUP_BRANCH" || echo "::warning::rebase did not apply cleanly"
           if git push -u origin "HEAD:refs/heads/$GROUP_BRANCH"; then
-            echo "::notice::pushed $COUNT commits to $GROUP_BRANCH after rebase, tip $(git rev-parse --short HEAD)"
+            echo "::notice::pushed to $GROUP_BRANCH after rebase, tip $(git rev-parse --short HEAD)"
           else
             echo "::error::could not push $GROUP_BRANCH"
             exit 1
