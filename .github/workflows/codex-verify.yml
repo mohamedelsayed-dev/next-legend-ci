@@ -228,3 +228,12 @@ jobs:
           done
           echo '```' >> "$GITHUB_STEP_SUMMARY"
           df -h / >> "$GITHUB_STEP_SUMMARY" || true
+
+      - name: upload the build and test logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: verify-logs-${{ github.run_id }}
+          path: /home/runner/out/*.log
+          if-no-files-found: warn
+          retention-days: 7
