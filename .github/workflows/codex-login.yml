@@ -1,0 +1,58 @@
+name: codex-login
+
+# Device login for the Codex CLI, run here because a login has to stay alive while
+# the code is approved in a browser. Prints the one-time code, waits for approval,
+# then stores the resulting auth.json as CODEX_AUTH_JSON.
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CODEX_HOME: /home/runner/.codex
+
+jobs:
+  login:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - name: install the codex cli
+        run: npm i -g @openai/codex
+
+      - name: device login
+        run: |
+          set -uo pipefail
+          mkdir -p "$CODEX_HOME"
+          rm -f /tmp/login.log
+          (codex login --device-auth > /tmp/login.log 2>&1 &)
+          for i in $(seq 1 60); do
+            sleep 2
+            if grep -qi "one-time code" /tmp/login.log; then break; fi
+          done
+          cat /tmp/login.log
+          echo "----- waiting up to 10 minutes for the code to be approved -----"
+          for i in $(seq 1 300); do
+            sleep 2
+            if [ -s "$CODEX_HOME/auth.json" ]; then echo "auth.json written"; break; fi
+          done
+          ls -l "$CODEX_HOME" || true
+
+      - name: show who is signed in
+        run: |
+          set -uo pipefail
+          codex login status || true
+          python3 -c "import json,base64;p='/home/runner/.codex/auth.json';d=json.load(open(p));t=(d.get('tokens') or {}).get('id_token') or d.get('id_token') or '';q=t.split('.')[1] if '.' in t else '';c=json.loads(base64.urlsafe_b64decode(q+'='*(-len(q)%4))) if q else {};print('EMAIL:',c.get('email'));print('PLAN:',(c.get('https://api.openai.com/auth') or {}).get('chatgpt_plan_type'))"
+
+      - name: store the auth secret
+        env:
+          GH_TOKEN: ${{ secrets.CODEX_PUSH_TOKEN }}
+        run: |
+          set -uo pipefail
+          if [ -s "$CODEX_HOME/auth.json" ]; then
+            gh secret set CODEX_AUTH_JSON --repo mohamedelsayed-dev/next-legend-ci < "$CODEX_HOME/auth.json" && echo "CODEX_AUTH_JSON updated"
+          else
+            echo "::error::no auth.json, nothing to store"
+            exit 1
+          fi
