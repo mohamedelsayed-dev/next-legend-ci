@@ -1,0 +1,25 @@
+name: codex-whoami
+
+# Prints which ChatGPT account the stored CODEX_AUTH_JSON belongs to, so a run can
+# name its account without guessing. No login, no codex invocation.
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  whoami:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: read the stored auth
+        env:
+          AUTH: ${{ secrets.CODEX_AUTH_JSON }}
+        run: |
+          set -uo pipefail
+          mkdir -p /tmp/a
+          printf '%s' "$AUTH" > /tmp/a/auth.json
+          ls -l /tmp/a/auth.json
+          python3 -c "import json,base64;p='/tmp/a/auth.json';d=json.load(open(p));t=(d.get('tokens') or {}).get('id_token') or d.get('id_token') or '';q=t.split('.')[1] if '.' in t else '';c=json.loads(base64.urlsafe_b64decode(q+'='*(-len(q)%4))) if q else {};print('EMAIL:',c.get('email'));a=c.get('https://api.openai.com/auth') or {};print('PLAN:',a.get('chatgpt_plan_type'));print('ACCOUNT_ID:',(d.get('tokens') or {}).get('account_id') or a.get('chatgpt_account_id'));print('KEYS:',sorted((d.get('tokens') or {}).keys()))"
