@@ -1,0 +1,60 @@
+name: ue-link
+
+# Reads the public Unreal Engine for Linux page in a real browser and reports
+# whether the current signed engine zip link can be recovered from it.
+# Prints the file name and size only, never the signed URL.
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  probe:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+
+      - name: install chromium for playwright
+        run: |
+          npm init -y >/dev/null 2>&1
+          npm i playwright@1.49.1 >/dev/null 2>&1
+          npx playwright install --with-deps chromium >/dev/null 2>&1
+          echo "chromium installed"
+
+      - name: read the linux page
+        run: |
+          cat > probe.js <<'JS'
+          const { chromium } = require('playwright');
+          (async () => {
+            const b = await chromium.launch({ args: ['--no-sandbox'] });
+            const p = await b.newPage({ userAgent: 'Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36' });
+            await p.goto('https://www.unrealengine.com/linux', { waitUntil: 'domcontentloaded', timeout: 90000 });
+            await p.waitForTimeout(8000);
+            const title = await p.title();
+            const links = await p.$$eval('a[href]', as => as.map(a => a.getAttribute('href')).filter(h => h && h.includes('ucs-blob-store')));
+            const rows = await p.evaluate(() => {
+              const out = [];
+              document.querySelectorAll('tr').forEach(tr => {
+                const t = tr.innerText.replace(/\s+/g, ' ').trim();
+                if (/Linux_Unreal_Engine/.test(t)) out.push(t.slice(0, 120));
+              });
+              return out.slice(0, 4);
+            });
+            console.log('page title: ' + title);
+            console.log('signed links found: ' + links.length);
+            console.log('engine rows: ' + JSON.stringify(rows));
+            if (links.length === 0) { console.log('RESULT: no signed link'); process.exit(2); }
+            console.log('RESULT: signed link available, length ' + links[0].length);
+            await b.close();
+          })();
+          JS
+          node probe.js
+
+      - name: summary
+        if: always()
+        run: echo "probe finished with status ${{ job.status }}" >> "$GITHUB_STEP_SUMMARY"
