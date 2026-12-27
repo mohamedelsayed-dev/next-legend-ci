@@ -1,0 +1,52 @@
+name: branch-rebase
+
+# Rebuilds a branch on a new base, keeping only the commits named, so a branch cut
+# from an old main can drop duplicate row commits instead of replaying them.
+
+on:
+  workflow_dispatch:
+    inputs:
+      branch:
+        description: "Branch in next-legend to rebuild"
+        required: true
+        default: "build/completeness-audit"
+      onto:
+        description: "Base branch to rebuild on"
+        required: true
+        default: "main"
+      keep:
+        description: "Commits to keep, oldest first, space separated shas"
+        required: true
+
+permissions:
+  contents: read
+
+jobs:
+  rebuild:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: mohamedelsayed-dev/next-legend
+          token: ${{ secrets.CODEX_PUSH_TOKEN }}
+          path: proj
+          ref: ${{ inputs.onto }}
+          fetch-depth: 0
+
+      - name: rebuild the branch on the new base
+        run: |
+          set -euo pipefail
+          cd proj
+          git config user.name "codex-agent"
+          git config user.email "codex-agent@users.noreply.github.com"
+          git fetch origin "${{ inputs.branch }}"
+          echo "old tip: $(git rev-parse --short origin/${{ inputs.branch }})"
+          git checkout -B "${{ inputs.branch }}" "origin/${{ inputs.onto }}"
+          for sha in ${{ inputs.keep }}; do
+            echo "== cherry-pick $sha"
+            git cherry-pick -x "$sha"
+          done
+          echo "new tip: $(git rev-parse --short HEAD)"
+          git log --oneline -8
+          git push --force-with-lease origin "${{ inputs.branch }}"
