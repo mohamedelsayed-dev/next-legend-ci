@@ -1,0 +1,45 @@
+name: repo-write
+
+# Writes one file in this repository from a base64 blob, commits it on main and
+# pushes. Used when the web editor mangles whitespace. Content is passed base64
+# so no indentation or newline is lost in transit.
+
+on:
+  workflow_dispatch:
+    inputs:
+      path:
+        description: "Repository-relative path to write"
+        required: true
+      b64:
+        description: "File content, base64 (single line)"
+        required: true
+      message:
+        description: "Commit message"
+        required: true
+
+permissions:
+  contents: write
+
+jobs:
+  write:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: checkout
+        uses: actions/checkout@v4
+
+      - name: write and push
+        env:
+          P: ${{ inputs.path }}
+          B: ${{ inputs.b64 }}
+          M: ${{ inputs.message }}
+        run: |
+          set -euo pipefail
+          printf '%s' "$B" | base64 -d > "$P"
+          git config user.name "codex-agent"
+          git config user.email "codex-agent@users.noreply.github.com"
+          git add "$P"
+          git commit -m "$M"
+          git push
+          echo "wrote $P"
+          git log -1 --stat --oneline
