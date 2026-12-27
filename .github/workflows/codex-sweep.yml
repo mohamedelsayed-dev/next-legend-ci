@@ -1,10 +1,10 @@
 name: codex-sweep
 
-# One run takes every remaining row from the review, in order. One commit per row,
-# each row's audit line changed in its own commit, and nothing is pushed until the
-# run is done: a single push at the end moves every commit this run made. That push
-# step runs even when a row fails or the job hits its timeout, so work already
-# committed still lands. A rejected push is rebased and retried once.
+# One run is one Codex session: it takes the whole remaining row list in a single
+# brief, works through the rows in order, and commits each row on its own with the
+# row ID in the message. Nothing is pushed during the session; one push at the end
+# moves every commit the run made, and that push step runs even when the session
+# fails or the job hits its timeout.
 
 on:
   workflow_dispatch:
@@ -17,9 +17,9 @@ on:
         description: "Comma-separated row ids, in the order to build them"
         required: true
       max_minutes:
-        description: "Wall-clock limit for each row's Codex turn"
+        description: "Wall-clock limit for the whole Codex session"
         required: false
-        default: "20"
+        default: "300"
 
 permissions:
   contents: read
@@ -47,7 +47,9 @@ jobs:
           ref: ${{ inputs.branch }}
           fetch-depth: 0
 
-      - name: prepare the branch
+      - name: prepare the branch and the remaining list
+        env:
+          ROWS: ${{ inputs.rows }}
         run: |
           set -euo pipefail
           cd "$WORK"
@@ -56,6 +58,20 @@ jobs:
           git checkout -B "${{ inputs.branch }}"
           echo "tip: $(git rev-parse --short HEAD)"
           mkdir -p "$OUT"
+          python3 - "$ROWS" > "$OUT/remaining.txt" <<'PY'
+          import re, subprocess, sys
+          rows = [r.strip() for r in sys.argv[1].split(",") if r.strip()]
+          log = subprocess.run(["git", "log", "--oneline", "-2000"], capture_output=True, text=True).stdout
+          done = set()
+          for line in log.splitlines():
+              m = re.match(r"^[0-9a-f]+ (\d+)[ :]", line)
+              if m:
+                  done.add(m.group(1))
+          remaining = [r for r in rows if r not in done]
+          print("\n".join(remaining))
+          print(f"::notice::rows in the list: {len(rows)}, already committed: {len(rows) - len(remaining)}, to build now: {len(remaining)}", file=sys.stderr)
+          PY
+          echo "rows to build: $(grep -c . "$OUT/remaining.txt" || true)"
 
       - name: install the codex cli
         run: |
@@ -73,41 +89,41 @@ jobs:
           mkdir -p "$CODEX_HOME"
           printf '%s' "$CODEX_AUTH_JSON" > "$CODEX_HOME/auth.json"
 
-      - name: build the rows, one commit each
+      - name: one codex session builds every row
         env:
-          ROWS: ${{ inputs.rows }}
           MAX_MINUTES: ${{ inputs.max_minutes }}
           BRANCH: ${{ inputs.branch }}
         run: |
           set -uo pipefail
           cd "$WORK"
-          IFS=',' read -ra LIST <<< "$ROWS"
-          for ROW in "${LIST[@]}"; do
-            ROW="$(echo "$ROW" | tr -d '[:space:]')"
-            [ -z "$ROW" ] && continue
-            if git log --oneline -500 | grep -qE "^[0-9a-f]+ ${ROW}[ :]"; then
-              echo "::notice::row $ROW already has a commit on $BRANCH, skipping"
-              continue
-            fi
-            {
-              echo "Build row $ROW only, from COMPLETENESS-AUDIT.md at the repository root."
-              echo "Implement the requirement for row $ROW in the code so the gap is closed, not described."
-              echo "Then change row $ROW's line in COMPLETENESS-AUDIT.md to satisfied, with the evidence naming the code you changed, in the same commit."
-              echo "Commit that change on its own with a message that starts with '$ROW '."
-              echo "Do not touch any other row's audit line, do not reformat, do not refactor anything outside this row."
-              echo "Never commit to main. Stay on $BRANCH."
-              echo "Answer in at most six lines: what you changed, the files you touched, and the sha you committed."
-            } > /home/runner/brief.txt
-            echo "::group::row $ROW"
-            timeout "$(( MAX_MINUTES * 60 ))" codex exec --dangerously-bypass-approvals-and-sandbox --skip-git-repo-check --model gpt-6.3-astra --effort medium --verbosity low --no-subagents --no-read-memories --web-search disabled - < /home/runner/brief.txt 2>&1 | tee "$OUT/codex-$ROW.log" || echo "::warning::row $ROW codex turn ended with a non-zero status"
-            echo "::endgroup::"
-            if [ -n "$(git status --porcelain)" ]; then
-              git add -A
-              git commit -m "$ROW $(git diff --cached --name-only | head -1) audit and code for row $ROW" || true
-            fi
-            echo "::notice::row $ROW done, head is $(git rev-parse --short HEAD)"
-            git log --oneline -1
-          done
+          if [ ! -s "$OUT/remaining.txt" ]; then
+            echo "::notice::every row in the list already has a commit, nothing to build"
+            exit 0
+          fi
+          LIST="$(paste -sd', ' "$OUT/remaining.txt")"
+          {
+            echo "You are closing completeness gaps in the Next Legend repository."
+            echo "You are on branch $BRANCH. Never commit to main, never switch branches, never push."
+            echo
+            echo "Read COMPLETENESS-AUDIT.md at the repository root first."
+            echo
+            echo "Work through these rows in this exact order:"
+            echo "$LIST"
+            echo
+            echo "For each row, one at a time:"
+            echo "1. Implement the missing work for that row in the code so the gap is closed, not described."
+            echo "2. Change that row's line in COMPLETENESS-AUDIT.md to satisfied, with the evidence naming the code you changed, in the same commit."
+            echo "3. Commit that row on its own with a message that starts with the row ID, then move on to the next row."
+            echo "Do not touch another row's audit line in that commit. Do not reformat or refactor anything outside the row."
+            echo "Do not stop to ask questions and do not stop after one row: keep going through the whole list in this one session."
+            echo "If a row cannot be finished, leave it uncommitted, note why in one line, and continue with the next row."
+            echo
+            echo "When the list is done, print one line per row: row ID, sha, and the files you changed."
+          } > /home/runner/brief.txt
+          echo "brief rows: $(wc -l < "$OUT/remaining.txt")"
+          timeout "$(( MAX_MINUTES * 60 ))" codex exec --dangerously-bypass-approvals-and-sandbox --skip-git-repo-check --model gpt-6.3-astra --effort medium --verbosity low --no-subagents --no-read-memories --web-search disabled - < /home/runner/brief.txt 2>&1 | tee "$OUT/codex-session.log" || echo "::warning::the codex session ended with a non-zero status"
+          echo "commits this session made: $(git rev-list --count "origin/$BRANCH..HEAD")"
+          git log --oneline "origin/$BRANCH..HEAD" | head -60
 
       - name: push the run's commits
         if: always()
@@ -139,4 +155,4 @@ jobs:
         run: |
           cd "$WORK" || exit 0
           echo "## sweep finished" >> "$GITHUB_STEP_SUMMARY"
-          git log --oneline -40 >> "$GITHUB_STEP_SUMMARY" || true
+          git log --oneline -60 >> "$GITHUB_STEP_SUMMARY" || true
