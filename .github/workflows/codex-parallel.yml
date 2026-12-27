@@ -1,0 +1,140 @@
+name: codex-parallel
+
+# Parallel row build. One dispatch fans out to one job per group; each job is a
+# single Codex session on its own branch (rows/g1 ... rows/gN) off the base branch.
+# Each session is handed its rows with the file and line from the review, so it does
+# not spend minutes searching. One commit per row, the row's audit line in that same
+# commit, and one push to that branch at the end - made even if the session fails.
+
+on:
+  workflow_dispatch:
+    inputs:
+      base:
+        description: "Branch to start each group branch from"
+        required: true
+        default: "build/completeness-audit"
+      groups:
+        description: "JSON array of {branch, rows}; rows are 'ID file:line; ID file:line'"
+        required: true
+      max_minutes:
+        description: "Wall-clock limit for each group's Codex session"
+        required: false
+        default: "120"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: codex-parallel-${{ github.run_id }}
+  cancel-in-progress: false
+
+env:
+  WORK: ${{ github.workspace }}/proj
+  OUT: /home/runner/out
+  CODEX_HOME: /home/runner/.codex
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 150
+    strategy:
+      fail-fast: false
+      max-parallel: 8
+      matrix:
+        group: ${{ fromJSON(inputs.groups) }}
+    name: ${{ matrix.group.branch }}
+    steps:
+      - name: checkout the base branch
+        uses: actions/checkout@v4
+        with:
+          repository: mohamedelsayed-dev/next-legend
+          token: ${{ secrets.CODEX_PUSH_TOKEN }}
+          path: proj
+          ref: ${{ inputs.base }}
+          fetch-depth: 0
+
+      - name: create this group's branch
+        env:
+          GROUP_BRANCH: ${{ matrix.group.branch }}
+        run: |
+          set -euo pipefail
+          cd "$WORK"
+          git config user.name "codex-agent"
+          git config user.email "codex-agent@users.noreply.github.com"
+          git checkout -B "$GROUP_BRANCH"
+          echo "branch $GROUP_BRANCH from $(git rev-parse --short HEAD)"
+          mkdir -p "$OUT"
+
+      - name: install the codex cli
+        run: |
+          set -euo pipefail
+          npm i -g @openai/codex
+          codex --version
+
+      - name: write the codex auth file from the secret
+        env:
+          CODEX_AUTH_JSON: ${{ secrets.CODEX_AUTH_JSON }}
+        run: |
+          set -euo pipefail
+          umask 077
+          if [ -z "${CODEX_AUTH_JSON:-}" ]; then echo "::error::CODEX_AUTH_JSON is not set"; exit 1; fi
+          mkdir -p "$CODEX_HOME"
+          printf '%s' "$CODEX_AUTH_JSON" > "$CODEX_HOME/auth.json"
+
+      - name: one codex session builds this group
+        env:
+          ROWS: ${{ matrix.group.rows }}
+          GROUP_BRANCH: ${{ matrix.group.branch }}
+          MAX_MINUTES: ${{ inputs.max_minutes }}
+        run: |
+          set -uo pipefail
+          cd "$WORK"
+          {
+            echo "You are closing completeness gaps in the Next Legend repository."
+            echo "You are on branch $GROUP_BRANCH. Never commit to main, never touch build/completeness-audit, never push."
+            echo
+            echo "Read COMPLETENESS-AUDIT.md at the repository root once, then work through these rows in this order."
+            echo "Each row is given as: row id, then the file and lines the review points at."
+            echo
+            echo "$ROWS" | tr ';' '\n' | sed '/^[[:space:]]*$/d' | sed 's/^ */ROW: /'
+            echo
+            echo "For each row, one at a time:"
+            echo "1. Open the file and lines given for that row; that is where the gap is."
+            echo "2. Implement the missing work in the code so the gap is closed, not described."
+            echo "3. Change that row's line in COMPLETENESS-AUDIT.md to satisfied, with the evidence naming the code you changed, in the same commit."
+            echo "4. Commit that row on its own with a message that starts with the row id, then move to the next row."
+            echo "Skip any row that already has a commit on this branch whose message starts with its id."
+            echo "Do not touch another row's audit line in that commit, and do not reformat or refactor outside the row."
+            echo "Do not stop to ask questions and do not stop after one row: work through the whole list in this session."
+            echo "If a row cannot be finished, leave it uncommitted, note why in one line, and continue with the next."
+            echo
+            echo "When the list is done, print one line per row: row id, sha, files changed."
+          } > /home/runner/brief.txt
+          timeout "$(( MAX_MINUTES * 60 ))" codex exec --dangerously-bypass-approvals-and-sandbox --skip-git-repo-check --model gpt-6.3-astra --effort medium --verbosity low --no-subagents --no-read-memories --web-search disabled - < /home/runner/brief.txt 2>&1 | tee "$OUT/codex-$GROUP_BRANCH.log" || echo "::warning::the codex session ended with a non-zero status"
+          echo "commits this session made: $(git rev-list --count "origin/$GROUP_BRANCH..HEAD" 2>/dev/null || echo 0)"
+          git log --oneline -40
+
+      - name: push this group's branch
+        if: always()
+        env:
+          GROUP_BRANCH: ${{ matrix.group.branch }}
+        run: |
+          set -uo pipefail
+          cd "$WORK" || exit 0
+          git config user.name "codex-agent"
+          git config user.email "codex-agent@users.noreply.github.com"
+          COUNT="$(git rev-list --count "origin/$GROUP_BRANCH..HEAD" 2>/dev/null || echo 0)"
+          echo "commits to push on $GROUP_BRANCH: $COUNT"
+          if [ "$COUNT" = "0" ]; then echo "::notice::no new commits on $GROUP_BRANCH"; exit 0; fi
+          if git push -u origin "HEAD:refs/heads/$GROUP_BRANCH"; then
+            echo "::notice::pushed $COUNT commits to $GROUP_BRANCH, tip $(git rev-parse --short HEAD)"
+            exit 0
+          fi
+          echo "::warning::push rejected on $GROUP_BRANCH, rebasing onto origin/$GROUP_BRANCH and retrying once"
+          git pull --rebase --autostash origin "$GROUP_BRANCH" || echo "::warning::rebase did not apply cleanly"
+          if git push -u origin "HEAD:refs/heads/$GROUP_BRANCH"; then
+            echo "::notice::pushed $COUNT commits to $GROUP_BRANCH after rebase, tip $(git rev-parse --short HEAD)"
+          else
+            echo "::error::could not push $GROUP_BRANCH"
+            exit 1
+          fi
