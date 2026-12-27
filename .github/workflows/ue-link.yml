@@ -31,12 +31,17 @@ jobs:
           cat > probe.js <<'JS'
           const { chromium } = require('playwright');
           (async () => {
-            const b = await chromium.launch({ args: ['--no-sandbox'] });
+            const b = await chromium.launch({ channel: 'chrome', headless: true, args: ['--no-sandbox', '--disable-blink-features=AutomationControlled', '--disable-dev-shm-usage'] });
             const p = await b.newPage({ userAgent: 'Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36' });
             await p.goto('https://www.unrealengine.com/linux', { waitUntil: 'domcontentloaded', timeout: 90000 });
-            await p.waitForTimeout(8000);
+            let links = [];
+            for (let i = 0; i < 12 && links.length === 0; i++) {
+              await p.waitForTimeout(5000);
+              links = await p.$$eval('a[href]', as => as.map(x => x.getAttribute('href')).filter(h => h && h.includes('ucs-blob-store')));
+              console.log('wait ' + (i + 1) + ' title: ' + (await p.title()) + ' links: ' + links.length);
+            }
             const title = await p.title();
-            const links = await p.$$eval('a[href]', as => as.map(a => a.getAttribute('href')).filter(h => h && h.includes('ucs-blob-store')));
+            const linkCount = links.length;
             const rows = await p.evaluate(() => {
               const out = [];
               document.querySelectorAll('tr').forEach(tr => {
