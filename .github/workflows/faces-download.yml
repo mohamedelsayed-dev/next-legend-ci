@@ -100,29 +100,51 @@ jobs:
           echo "direct links: $n" >> "$GITHUB_STEP_SUMMARY"
           if [ "$n" -lt 1 ]; then echo "::error::no direct sharemods links resolved"; exit 1; fi
 
-      - name: download the archives
+      - name: download and verify each archive, with retries
         run: |
-          set -euo pipefail
+          set -uo pipefail
           cd /home/runner/pack
+          : > verified.txt
           while read -r u; do
-            echo "downloading $u"
-            curl -fL --retry 3 --retry-delay 5 --max-time 5400 -O -J "$u"
+            [ -n "$u" ] || continue
+            base=$(basename "${u%%\?*}")
+            ok=0
+            for attempt in 1 2 3; do
+              echo "attempt $attempt for $base"
+              rm -f "$base"
+              if ! curl -fL --retry 2 --retry-delay 5 --max-time 5400 -o "$base" "$u"; then
+                echo "curl failed on attempt $attempt"; sleep 10; continue
+              fi
+              sz=$(stat -c%s "$base" 2>/dev/null || echo 0)
+              echo "downloaded $base ($sz bytes)"
+              if /opt/rar/unrar t -idq "$base" >/dev/null 2>&1; then
+                echo "verified $base on attempt $attempt"
+                echo "$base" >> verified.txt
+                ok=1
+                break
+              fi
+              echo "unrar test failed for $base on attempt $attempt"
+              sleep 10
+            done
+            if [ "$ok" -ne 1 ]; then
+              echo "::error::could not get a clean copy of $base after 3 attempts"
+              exit 1
+            fi
           done < direct.txt
           ls -l
-          got=$(ls -1 *.rar 2>/dev/null | wc -l)
-          echo "archives: $got" >> "$GITHUB_STEP_SUMMARY"
-          ls -l *.rar >> "$GITHUB_STEP_SUMMARY" 2>/dev/null || true
-          if [ "$got" -lt 1 ]; then echo "::error::no archive downloaded"; exit 1; fi
+          echo "verified archives: $(wc -l < verified.txt)" >> "$GITHUB_STEP_SUMMARY"
+          cat verified.txt >> "$GITHUB_STEP_SUMMARY" || true
+          if [ ! -s verified.txt ]; then echo "::error::no archive verified"; exit 1; fi
 
-      - name: unrar
+      - name: unrar the verified archives
         run: |
           set -euo pipefail
           mkdir -p /home/runner/pack/x
-          for f in /home/runner/pack/*.rar; do
-            [ -e "$f" ] || continue
-            echo "== $f"
-            unrar x -o+ -idq "$f" /home/runner/pack/x/
-          done
+          cd /home/runner/pack
+          while read -r base; do
+            echo "== $base"
+            /opt/rar/unrar x -o+ -idq "$base" /home/runner/pack/x/
+          done < verified.txt
           du -sh /home/runner/pack/x >> "$GITHUB_STEP_SUMMARY"
           cpk=$(find /home/runner/pack/x -iname '*.cpk' | wc -l)
           echo "cpk files: $cpk" >> "$GITHUB_STEP_SUMMARY"
