@@ -1,0 +1,65 @@
+name: branch-recover
+
+# Brings commits back onto a branch by fetching each sha directly from origin,
+# for objects whose refs are gone. A conflict is aborted and reported.
+
+on:
+  workflow_dispatch:
+    inputs:
+      branch:
+        description: "Branch to add the commits to"
+        required: true
+        default: "build/completeness-audit"
+      shas:
+        description: "Commits to fetch and cherry-pick, oldest first, space separated"
+        required: true
+
+permissions:
+  contents: read
+
+jobs:
+  recover:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: mohamedelsayed-dev/next-legend
+          token: ${{ secrets.CODEX_PUSH_TOKEN }}
+          path: proj
+          ref: ${{ inputs.branch }}
+          fetch-depth: 0
+
+      - name: fetch and pick each sha
+        env:
+          SHAS: ${{ inputs.shas }}
+        run: |
+          set -uo pipefail
+          cd proj
+          git config user.name "codex-agent"
+          git config user.email "codex-agent@users.noreply.github.com"
+          GOT=""
+          LOST=""
+          for sha in $SHAS; do
+            echo "== $sha"
+            if git fetch origin "$sha" 2>/dev/null; then
+              echo "fetched $sha"
+              if git cherry-pick -x "$sha"; then
+                echo "picked $sha"
+                GOT="$GOT $sha"
+              else
+                git cherry-pick --abort || true
+                echo "CONFLICT $sha"
+                LOST="$LOST $sha(conflict)"
+              fi
+            else
+              echo "UNREACHABLE $sha"
+              LOST="$LOST $sha(unreachable)"
+            fi
+          done
+          echo "#### recovered" >> "$GITHUB_STEP_SUMMARY"
+          echo "$GOT" >> "$GITHUB_STEP_SUMMARY"
+          echo "#### not recovered" >> "$GITHUB_STEP_SUMMARY"
+          echo "$LOST" >> "$GITHUB_STEP_SUMMARY"
+          git log --oneline -8
+          git push origin "HEAD:${{ inputs.branch }}"
