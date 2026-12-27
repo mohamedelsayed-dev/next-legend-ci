@@ -1,7 +1,7 @@
 name: faces-torrent
 
 # Torrent lane: pulls one facepack2627 CPK out of the Football Life 2026
-# torrent with piece-hash verification, extracts it with Tools/faces/cpk.py,
+# torrent with aria2 (piece-hash verified), extracts it with Tools/faces/cpk.py,
 # and uploads the extracted face tree. One CPK per run, because a runner has
 # about 14 GB of disk and each CPK is 6.2 GB.
 
@@ -41,51 +41,76 @@ jobs:
           path: proj
           ref: faces/tools
 
-      - name: install libtorrent
+      - name: install aria2
         run: |
           set -euo pipefail
           mkdir -p "$OUT" "$DL"
-          python3 -m pip install --quiet libtorrent
-          python3 -c "import libtorrent as lt; print('libtorrent', lt.__version__)"
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq aria2
+          aria2c --version | head -2
 
-      - name: fetch the cpk from the swarm
+      - name: read the torrent metadata
         env:
           MAGNET: ${{ inputs.magnet }}
+        run: |
+          set -euo pipefail
+          cd "$DL"
+          aria2c --bt-metadata-only=true --bt-save-metadata=true --follow-torrent=false \
+                 --dir="$DL" --enable-dht=true --bt-enable-lpd=true --summary-interval=0 "$MAGNET" || true
+          ls -l "$DL"
+          tor=$(ls "$DL"/*.torrent 2>/dev/null | head -1)
+          if [ -z "$tor" ]; then echo "::error::no .torrent metadata saved"; exit 1; fi
+          echo "metadata: $tor"
+
+      - name: pick the cpk and fetch it
+        env:
           PART: ${{ inputs.part }}
+          MAGNET: ${{ inputs.magnet }}
           MAX_MINUTES: ${{ inputs.max_minutes }}
         run: |
           set -euo pipefail
-          python3 - <<'PY'
-          import libtorrent as lt, os, time
-          mag=os.environ["MAGNET"]; part=os.environ["PART"]; limit=int(os.environ["MAX_MINUTES"])*60
-          ses=lt.session({"listen_interfaces":"0.0.0.0:6881","enable_dht":True,"enable_lsd":True})
-          atp=lt.parse_magnet_uri(mag); atp.save_path=os.environ["DL"]
-          atp.storage_mode=lt.storage_mode_t.storage_mode_sparse
-          h=ses.add_torrent(atp)
-          t0=time.time()
-          while not h.status().has_metadata:
-              if time.time()-t0>600: raise SystemExit("no metadata after 10 minutes")
-              time.sleep(3)
-          ti=h.torrent_file()
-          names=[ti.file_at(i).path for i in range(ti.num_files())]
-          target=[i for i,n in enumerate(names) if "facepack2627" in n and part in n]
-          print("target files:", [(names[i], round(ti.file_at(i).size/1e9,2)) for i in target], flush=True)
-          if not target: raise SystemExit("no file matching %s" % part)
-          h.prioritize_files([1 if i in target else 0 for i in range(len(names))])
-          print("selected %d of %d files" % (len(target), len(names)), flush=True)
-          last=0
-          while True:
-              st=h.status()
-              if st.total_wanted and st.total_done>=st.total_wanted:
-                  print("COMPLETE", flush=True); break
-              if time.time()-t0>limit: raise SystemExit("time limit reached with %.2f of %.2f GB" % (st.total_done/1e9, st.total_wanted/1e9))
-              if time.time()-last>30:
-                  last=time.time()
-                  print("t=%ds peers=%d seeds=%d done=%.2f/%.2fGB rate=%.2fMB/s" % (int(time.time()-t0), st.num_peers, st.num_seeds, st.total_done/1e9, st.total_wanted/1e9, st.download_rate/1e6), flush=True)
-              time.sleep(5)
+          cd "$DL"
+          tor=$(ls "$DL"/*.torrent | head -1)
+          idx=$(python3 - "$tor" "$PART" <<'PY'
+          import sys
+          data=open(sys.argv[1],'rb').read()
+          part=sys.argv[2]
+          def dec(i):
+              c=data[i:i+1]
+              if c==b'i':
+                  j=data.index(b'e',i); return int(data[i+1:j]), j+1
+              if c==b'l':
+                  i+=1; out=[]
+                  while data[i:i+1]!=b'e':
+                      v,i=dec(i); out.append(v)
+                  return out, i+1
+              if c==b'd':
+                  i+=1; out={}
+                  while data[i:i+1]!=b'e':
+                      k,i=dec(i); v,i=dec(i); out[k]=v
+                  return out, i+1
+              j=data.index(b':',i); n=int(data[i:j]); return data[j+1:j+1+n], j+1+n
+          meta,_=dec(0)
+          files=meta[b'info'][b'files']
+          hits=[]
+          for n,f in enumerate(files, start=1):
+              p=b'/'.join(f[b'path']).decode('utf-8','replace')
+              if 'facepack2627' in p and part in p:
+                  hits.append(n); print("#", n, p, round(f[b'length']/1e9,2), "GB", file=sys.stderr)
+          print(",".join(str(x) for x in hits))
           PY
-          ls -lR "$DL" | head -30
+          )
+          echo "select-file: $idx"
+          echo "select-file: $idx" >> "$GITHUB_STEP_SUMMARY"
+          if [ -z "$idx" ]; then echo "::error::no file matching $PART in the torrent"; exit 1; fi
+          timeout $(( MAX_MINUTES * 60 )) aria2c \
+            --dir="$DL" --select-file="$idx" --seed-time=0 --follow-torrent=true \
+            --enable-dht=true --bt-enable-lpd=true --bt-max-peers=55 \
+            --max-connection-per-server=16 --split=16 --min-split-size=1M \
+            --file-allocation=none --summary-interval=30 --console-log-level=notice \
+            "$MAGNET" || true
           du -sh "$DL" | tee -a "$GITHUB_STEP_SUMMARY"
+          find "$DL" -iname '*.cpk' -exec ls -l {} \;
 
       - name: extract the cpk
         run: |
@@ -97,8 +122,8 @@ jobs:
             echo "== $c"
             python3 "$WORK/Tools/faces/cpk.py" list "$c" | head -5
             python3 "$WORK/Tools/faces/cpk.py" extract "$c" /home/runner/faces
-          done < <(find "$DL" -iname '*.cpk')
-          if [ "$found" -eq 0 ]; then echo "::error::no cpk after transfer"; exit 1; fi
+          done < <(find "$DL" -iname '*.cpk' -size +100M)
+          if [ "$found" -eq 0 ]; then echo "::error::no complete cpk after transfer"; exit 1; fi
           n=$(find /home/runner/faces -iname '*.fmdl' | wc -l)
           echo "fmdl files: $n" >> "$GITHUB_STEP_SUMMARY"
           du -sh /home/runner/faces >> "$GITHUB_STEP_SUMMARY"
