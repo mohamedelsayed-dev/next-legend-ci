@@ -1,0 +1,176 @@
+name: codex-face
+
+# One Codex session for the face lane. The session installs and drives Blender on
+# the runner, builds the binding table and loader, and produces the first twenty
+# generated faces. It pushes its work branch at the end even when it fails.
+
+on:
+  workflow_dispatch:
+    inputs:
+      branch:
+        description: "Branch this session works on"
+        required: true
+        default: "faces/lane1"
+      base:
+        description: "Branch to start from"
+        required: true
+        default: "build/completeness-audit"
+      brief:
+        description: "The session brief, plain text"
+        required: true
+      max_minutes:
+        description: "Wall-clock limit for the session"
+        required: false
+        default: "240"
+
+permissions:
+  contents: write
+  actions: write
+
+concurrency:
+  group: codex-face-${{ github.run_id }}
+  cancel-in-progress: false
+
+env:
+  WORK: ${{ github.workspace }}/proj
+  OUT: /home/runner/out
+  CODEX_HOME: /home/runner/.codex
+
+jobs:
+  full:
+    runs-on: ubuntu-latest
+    timeout-minutes: 300
+    steps:
+      - name: checkout the base branch
+        uses: actions/checkout@v4
+        with:
+          repository: mohamedelsayed-dev/next-legend
+          token: ${{ secrets.CODEX_PUSH_TOKEN }}
+          path: proj
+          ref: ${{ inputs.base }}
+          fetch-depth: 0
+
+      - name: create the work branch
+        run: |
+          set -euo pipefail
+          cd "$WORK"
+          git config user.name "codex-agent"
+          git config user.email "codex-agent@users.noreply.github.com"
+          git checkout -B "${{ inputs.branch }}"
+          echo "branch ${{ inputs.branch }} from $(git rev-parse --short HEAD)"
+          mkdir -p "$OUT"
+
+      - name: install the codex cli
+        run: |
+          set -euo pipefail
+          npm i -g @openai/codex
+          codex --version
+
+      - name: install the astra skills pack at a pinned commit
+        env:
+          PACK_SHA: 9a169a78d07850f09da5a276dd472f3ea27cb02a
+        run: |
+          set -euo pipefail
+          git clone --quiet https://github.com/51bodila/101-percent-of-astra-6.3 /home/runner/astra-pack
+          cd /home/runner/astra-pack
+          git checkout --quiet "$PACK_SHA"
+          echo "pack commit: $(git rev-parse HEAD)" >> "$GITHUB_STEP_SUMMARY"
+          CODEX_HOME="$CODEX_HOME" bash ./install.sh 2>&1 | tail -n 40 >> "$GITHUB_STEP_SUMMARY"
+          if [ -f "$CODEX_HOME/astra.config.toml" ]; then
+            sed -i 's/^model_reasoning_effort[[:space:]]*=.*/model_reasoning_effort = "low"/' "$CODEX_HOME/astra.config.toml"
+          fi
+          echo "skills installed: $(find /home/runner/.agents/skills -maxdepth 1 -mindepth 1 -type d | wc -l)" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: write the codex auth file from the secret
+        env:
+          CODEX_AUTH_JSON: ${{ secrets.CODEX_AUTH_JSON }}
+        run: |
+          set -euo pipefail
+          umask 077
+          if [ -z "${CODEX_AUTH_JSON:-}" ]; then echo "::error::CODEX_AUTH_JSON is not set"; exit 1; fi
+          mkdir -p "$CODEX_HOME"
+          printf '%s' "$CODEX_AUTH_JSON" > "$CODEX_HOME/auth.json"
+
+      - name: preinstall blender and the makehuman assets
+        continue-on-error: true
+        run: |
+          set -uo pipefail
+          B=/home/runner/blender
+          mkdir -p "$B" && cd "$B"
+          curl -fsSL --retry 3 -o blender.tar.xz https://download.blender.org/release/Blender4.5/blender-4.5.9-linux-x64.tar.xz && tar -xf blender.tar.xz && rm -f blender.tar.xz || echo "::warning::blender download failed"
+          curl -fsSL --retry 3 -o msa.zip https://files.makehumancommunity.org/asset_packs/makehuman_system_assets/makehuman_system_assets_cc0.zip || echo "::warning::makehuman assets download failed"
+          curl -fsSL --retry 3 -o mpfb2.zip https://github.com/makehumancommunity/mpfb2/archive/refs/heads/master.zip || echo "::warning::mpfb2 download failed"
+          "$B"/blender-4.5.9-linux-x64/blender --version 2>/dev/null | head -2 || true
+          ls -l "$B"
+
+      - name: one codex session with full control
+        env:
+          MAX_MINUTES: ${{ inputs.max_minutes }}
+          BRIEF: ${{ inputs.brief }}
+          GH_TOKEN: ${{ secrets.CODEX_PUSH_TOKEN }}
+          GH_TOKEN_CI: ${{ github.token }}
+          CI_REPO: ${{ github.repository }}
+        run: |
+          set -uo pipefail
+          cd "$WORK"
+          printf '%s\n' "$BRIEF" > /home/runner/brief.txt
+          echo "brief bytes: $(wc -c < /home/runner/brief.txt)"
+          timeout "$(( MAX_MINUTES * 60 ))" codex exec --dangerously-bypass-approvals-and-sandbox --skip-git-repo-check --model gpt-6.3-astra --effort low --verbosity low --no-subagents --no-read-memories --web-search disabled - < /home/runner/brief.txt 2>&1 | awk 'NR<=2000 {print; fflush()}' | tee "$OUT/codex-session.log" || echo "::warning::the codex session ended with a non-zero status"
+          git log --oneline -40
+
+      - name: count session tool calls
+        if: always()
+        run: |
+          LOG=$(ls /home/runner/out/codex-*.log 2>/dev/null | head -1)
+          {
+            echo "## session line counts"
+            echo "- total lines: $(wc -l < "$LOG" 2>/dev/null || echo 0)"
+            for p in '^exec' 'apply_patch' 'shell' '^read' 'grep' 'git ' 'blender' 'render'; do
+              echo "- matching $p: $(grep -c "$p" "$LOG" 2>/dev/null || echo 0)"
+            done
+          } | tee -a "$GITHUB_STEP_SUMMARY"
+
+      - name: record the session tail in the summary
+        if: always()
+        run: |
+          set -uo pipefail
+          {
+            echo ""
+            echo "## session tail and commits"
+            echo '```'
+            tail -n 60 /home/runner/out/codex-*.log 2>/dev/null || echo "no session log file"
+            echo '```'
+            echo ""
+            echo "commits above the base:"
+            echo '```'
+            cd /home/runner/work/next-legend-ci/next-legend-ci/proj 2>/dev/null && { git fetch --quiet origin "${{ inputs.base }}" 2>/dev/null || true; echo "count: $(git rev-list --count "origin/${{ inputs.base }}..HEAD" 2>/dev/null || echo 0)"; git log --oneline "origin/${{ inputs.base }}..HEAD" 2>/dev/null | head -40 || true; }
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: push the work branch
+        if: always()
+        env:
+          WORK_BRANCH: ${{ inputs.branch }}
+        run: |
+          set -uo pipefail
+          cd "$WORK" || exit 0
+          git config user.name "codex-agent"
+          git config user.email "codex-agent@users.noreply.github.com"
+          if git ls-remote --exit-code --heads origin "$WORK_BRANCH" >/dev/null 2>&1; then
+            COUNT="$(git rev-list --count "origin/$WORK_BRANCH..HEAD")"
+            echo "commits ahead of origin/$WORK_BRANCH: $COUNT"
+            if [ "$COUNT" = "0" ]; then echo "::notice::nothing new on $WORK_BRANCH"; exit 0; fi
+          else
+            echo "origin/$WORK_BRANCH does not exist yet; pushing HEAD"
+          fi
+          if git push -u origin "HEAD:refs/heads/$WORK_BRANCH"; then
+            echo "::notice::pushed to $WORK_BRANCH, tip $(git rev-parse --short HEAD)"
+            exit 0
+          fi
+          git pull --rebase --autostash origin "$WORK_BRANCH" || echo "::warning::rebase did not apply cleanly"
+          if git push -u origin "HEAD:refs/heads/$WORK_BRANCH"; then
+            echo "::notice::pushed to $WORK_BRANCH after rebase"
+          else
+            echo "::error::could not push $WORK_BRANCH"
+            exit 1
+          fi
