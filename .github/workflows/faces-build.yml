@@ -48,15 +48,15 @@ jobs:
           fetch-depth: 0
 
       - name: fetch the extracted face tree
-        uses: dawidd6/action-download-artifact@v6
-        with:
-          github_token: ${{ secrets.CODEX_PUSH_TOKEN }}
-          repo: mohamedelsayed-dev/next-legend-ci
-          workflow: faces-download.yml
-          run_id: ${{ inputs.run_id }}
-          name: ${{ inputs.artifact_name }}
-          path: /home/runner/faces
-          if_no_artifact_found: fail
+        env:
+          GH_TOKEN: ${{ secrets.CODEX_PUSH_TOKEN }}
+          RUN_ID: ${{ inputs.run_id }}
+          ARTIFACT: ${{ inputs.artifact_name }}
+        run: |
+          set -euo pipefail
+          mkdir -p "$FACES"
+          gh run download "$RUN_ID" --repo mohamedelsayed-dev/next-legend-ci -n "$ARTIFACT" -D "$FACES"
+          du -sh "$FACES"
 
       - name: inventory the tree
         run: |
