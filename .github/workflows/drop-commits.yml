@@ -1,0 +1,54 @@
+name: branch-drop
+
+# Drops named commits from a branch with an interactive rebase and force-pushes it,
+# so duplicate row commits come off without touching the rest of the branch.
+
+on:
+  workflow_dispatch:
+    inputs:
+      branch:
+        description: "Branch in next-legend to rewrite"
+        required: true
+        default: "build/completeness-audit"
+      onto:
+        description: "Base branch the branch sits on"
+        required: true
+        default: "main"
+      drop:
+        description: "Commits to drop, space separated short shas"
+        required: true
+
+permissions:
+  contents: read
+
+jobs:
+  drop:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: mohamedelsayed-dev/next-legend
+          token: ${{ secrets.CODEX_PUSH_TOKEN }}
+          path: proj
+          ref: ${{ inputs.branch }}
+          fetch-depth: 0
+
+      - name: drop the named commits
+        run: |
+          set -euo pipefail
+          cd proj
+          git config user.name "codex-agent"
+          git config user.email "codex-agent@users.noreply.github.com"
+          git fetch origin "${{ inputs.onto }}"
+          BASE=$(git merge-base HEAD "origin/${{ inputs.onto }}")
+          echo "merge-base: $(git rev-parse --short $BASE)  onto: $(git rev-parse --short origin/${{ inputs.onto }})"
+          git log --oneline "$BASE"..HEAD
+          sedexpr=""
+          for sha in ${{ inputs.drop }}; do
+            sedexpr="$sedexpr -e /^pick $sha /d"
+          done
+          GIT_SEQUENCE_EDITOR="sed -i $sedexpr" git rebase -i "$BASE"
+          echo "== after"
+          git log --oneline -12
+          git push --force-with-lease origin "HEAD:${{ inputs.branch }}"
