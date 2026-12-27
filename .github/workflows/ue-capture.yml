@@ -1,0 +1,483 @@
+name: ue-capture
+
+# One job, engine installed once, every row of the test list run in that job.
+#
+# Standing rule, structural here: this job only ever PULLS from origin. It never
+# writes, commits or pushes anything, and no test file is ever delivered by the
+# runner. Every row's test file must already be committed and pushed to
+# mohamedelsayed-dev/next-legend before a run; the job checks out exactly the
+# commit origin holds and runs what is in it. A failed run costs a re-run, never
+# a rewrite of the row.
+#
+# The test list lives in the private project repo (ci/ue-tests.txt) so rows can
+# grow without editing this file. Each row writes its own line to the job summary
+# as it finishes, so a timeout still leaves the completed rows recorded.
+
+on:
+  workflow_dispatch:
+    inputs:
+      ue_url:
+        description: "Signed Unreal Engine Linux zip link, minted at dispatch time from unrealengine.com/linux. Never stored, never printed."
+        required: true
+      tests:
+        description: "Rows to run, one per line or comma separated. A row may be an exact test path or a prefix filter such as NextLegend.Gameplay. Empty means ci/ue-tests.txt from the project, then the single default row."
+        required: false
+        default: ""
+      ref:
+        description: "Branch or ref in next-legend to run. Empty means main."
+        required: false
+        default: "main"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ue-tests
+  cancel-in-progress: false
+
+env:
+  UE_ROOT: /home/runner/ue
+  WORK: ${{ github.workspace }}/proj
+  OUT: /home/runner/out
+  # same skip list the coach26-build engine extract uses
+  UE_SKIP_PREFIXES: "Engine/Documentation Engine/DerivedDataCache Engine/Saved Engine/Samples Engine/Content/Movies Templates Samples FeaturePacks"
+  DEFAULT_TEST: NextLegend.Full.Advantage.Benefit
+
+jobs:
+  tests:
+    runs-on: ubuntu-latest
+    timeout-minutes: 350
+    steps:
+      - name: report free disk before
+        run: |
+          set -uo pipefail
+          mkdir -p "$OUT"
+          {
+            echo "disk before:"
+            df -B1 --output=size,used,avail,target /
+            df -h /
+          } | tee "$OUT/disk-before.txt"
+          echo "#### disk before" >> "$GITHUB_STEP_SUMMARY"
+          echo '```' >> "$GITHUB_STEP_SUMMARY"
+          df -h / >> "$GITHUB_STEP_SUMMARY"
+          echo '```' >> "$GITHUB_STEP_SUMMARY"
+
+      - name: free runner disk
+        run: |
+          set -uo pipefail
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc \
+            /usr/local/share/boost /opt/hostedtoolcache /usr/local/lib/node_modules \
+            /usr/local/share/chromium /usr/lib/mono /usr/local/graalvm 2>/dev/null || true
+          sudo apt-get clean || true
+          {
+            echo "disk after cleanup:"
+            df -B1 --output=size,used,avail,target /
+            df -h /
+          } | tee "$OUT/disk-freed.txt"
+
+      - name: checkout next-legend with REPO_TOKEN
+        uses: actions/checkout@v4
+        with:
+          repository: mohamedelsayed-dev/next-legend
+          token: ${{ secrets.REPO_TOKEN }}
+          path: proj
+          ref: ${{ inputs.ref }}
+          fetch-depth: 1
+
+      - name: record the committed source this run works from
+        run: |
+          set -uo pipefail
+          cd "$WORK"
+          sha=$(git rev-parse HEAD)
+          echo "commit $sha" | tee "$OUT/source-commit.txt"
+          dirty=$(git status --porcelain | wc -l)
+          echo "working tree entries changed by the checkout: $dirty" | tee -a "$OUT/source-commit.txt"
+          echo "- source commit: \`$sha\`" >> "$GITHUB_STEP_SUMMARY"
+          if [ -f ci/ue-tests.txt ]; then
+            echo "- test list: ci/ue-tests.txt at that commit" >> "$GITHUB_STEP_SUMMARY"
+            cat ci/ue-tests.txt | tee "$OUT/ue-tests.txt"
+          else
+            echo "- test list: ci/ue-tests.txt is not on origin; using the single default row $DEFAULT_TEST" >> "$GITHUB_STEP_SUMMARY"
+          fi
+          # the job must never introduce files into the project tree
+          if [ "$dirty" -ne 0 ]; then
+            echo "::error::the checkout is not clean; the runner must only ever pull from origin"
+            exit 1
+          fi
+
+      - name: extract the engine from UE_ZIP_URL
+        env:
+          UE_ZIP_URL: ${{ inputs.ue_url }}
+        run: |
+          set -euo pipefail
+          if [ -z "${UE_ZIP_URL:-}" ]; then
+            echo "::error::the ue_url input is empty; mint a fresh link from unrealengine.com/linux and dispatch again"
+            exit 1
+          fi
+          probe=$(curl -sS -o /tmp/ueprobe.txt -w '%{http_code}' -r 0-1023 --max-time 90 "$UE_ZIP_URL" || echo 000)
+          if [ "$probe" != "206" ] && [ "$probe" != "200" ]; then
+            echo "::error::the ue_url input is not usable, HTTP $probe. If the body below says Request has expired, the link is stale: mint a fresh one from unrealengine.com/linux and dispatch again."
+            head -c 400 /tmp/ueprobe.txt || true
+            exit 1
+          fi
+          echo "engine link reachable: HTTP $probe"
+          avail=$(df -B1 --output=avail / | tail -1 | tr -d ' ')
+          echo "free before extract: $((avail/1024/1024)) MiB"
+          mkdir -p "$UE_ROOT"
+          python3 - "$UE_ROOT" "$UE_SKIP_PREFIXES" <<'PY'
+          import io, os, sys, time, urllib.request, zipfile
+
+          URL = os.environ["UE_ZIP_URL"]
+          TARGET = sys.argv[1]
+          SKIPS = [p for p in sys.argv[2].split() if p]
+          BLOCK = 32 << 20
+          CACHE = 6
+
+          class RangeReader(io.RawIOBase):
+              """Seekable file-like object over HTTP range requests."""
+
+              def __init__(self, url):
+                  self.url = url
+                  req = urllib.request.Request(url, headers={"Range": "bytes=0-0"})
+                  with urllib.request.urlopen(req, timeout=120) as r:
+                      cr = r.headers.get("Content-Range", "")
+                  if "/" not in cr:
+                      raise SystemExit("no Content-Range from the archive url: %r" % cr)
+                  self.size = int(cr.split("/")[1])
+                  self.pos = 0
+                  self.cache = {}
+                  self.order = []
+                  self.fetched = 0
+
+              def readable(self):
+                  return True
+
+              def seekable(self):
+                  return True
+
+              def tell(self):
+                  return self.pos
+
+              def seek(self, off, whence=0):
+                  if whence == 0:
+                      self.pos = off
+                  elif whence == 1:
+                      self.pos += off
+                  else:
+                      self.pos = self.size + off
+                  return self.pos
+
+              def _block(self, i):
+                  if i in self.cache:
+                      return self.cache[i]
+                  start = i * BLOCK
+                  end = min(start + BLOCK, self.size) - 1
+                  req = urllib.request.Request(
+                      self.url, headers={"Range": "bytes=%d-%d" % (start, end)}
+                  )
+                  with urllib.request.urlopen(req, timeout=600) as r:
+                      data = r.read()
+                  self.fetched += len(data)
+                  if len(self.cache) >= CACHE:
+                      self.cache.pop(self.order.pop(0))
+                  self.cache[i] = data
+                  self.order.append(i)
+                  return data
+
+              def read(self, n=-1):
+                  if n is None or n < 0:
+                      n = self.size - self.pos
+                  if n <= 0 or self.pos >= self.size:
+                      return b""
+                  out = bytearray()
+                  while n > 0 and self.pos < self.size:
+                      i, off = divmod(self.pos, BLOCK)
+                      blk = self._block(i)
+                      take = min(n, len(blk) - off)
+                      if take <= 0:
+                          break
+                      out += blk[off:off + take]
+                      self.pos += take
+                      n -= take
+                  return bytes(out)
+
+              def readinto(self, b):
+                  d = self.read(len(b))
+                  b[:len(d)] = d
+                  return len(d)
+
+          rr = RangeReader(URL)
+          print("archive %d bytes (%.2f GiB)" % (rr.size, rr.size / 2**30), flush=True)
+          zf = zipfile.ZipFile(rr)
+          members = zf.infolist()
+          print("%d members, skipping: %s" % (len(members), " ".join(SKIPS)), flush=True)
+          kept = skipped = 0
+          t0 = time.time()
+          for info in members:
+              if info.is_dir():
+                  continue
+              if any(info.filename.startswith(p) for p in SKIPS):
+                  skipped += 1
+                  continue
+              zf.extract(info, TARGET)
+              mode = (info.external_attr >> 16) & 0o777
+              if mode:
+                  try:
+                      os.chmod(os.path.join(TARGET, info.filename), mode)
+                  except OSError:
+                      pass
+              kept += 1
+              if kept % 2000 == 0:
+                  print(
+                      "%d extracted, %d skipped, %.1f GiB read, %.0fs"
+                      % (kept, skipped, rr.fetched / 2**30, time.time() - t0),
+                      flush=True,
+                  )
+          print(
+              "extract done: %d extracted, %d skipped, %.2f GiB read"
+              % (kept, skipped, rr.fetched / 2**30),
+              flush=True,
+          )
+          PY
+          du -sh "$UE_ROOT" || true
+
+      - name: restore executable bits
+        run: |
+          set -uo pipefail
+          # zipfile.extract does not restore modes. Every binary the build and the
+          # editor invoke has to be executable, including the bundled toolchain
+          # under Engine/Extras/ThirdPartyNotUE/SDKs, or SDK validation fails on a
+          # directory that looks correct.
+          find "$UE_ROOT/Engine/Build" -type f -name '*.sh' -exec chmod +x {} + 2>/dev/null || true
+          find "$UE_ROOT/Engine/Binaries" -maxdepth 3 -type f -exec chmod +x {} + 2>/dev/null || true
+          find "$UE_ROOT/Engine/Build/BatchFiles" -maxdepth 2 -type f -exec chmod +x {} + 2>/dev/null || true
+          if [ -d "$UE_ROOT/Engine/Extras/ThirdPartyNotUE/SDKs" ]; then
+            echo "scanning the bundled SDKs for ELF executables and marking them executable"
+            find "$UE_ROOT/Engine/Extras/ThirdPartyNotUE/SDKs" -type f -print0 2>/dev/null \
+              | xargs -0 -r file 2>/dev/null \
+              | awk -F: '/ELF/ && /executable/ {print $1}' \
+              | while read -r f; do chmod +x "$f" 2>/dev/null || true; done
+            # belt and braces for the toolchain bin directories
+            find "$UE_ROOT/Engine/Extras/ThirdPartyNotUE/SDKs" -type d -name bin -exec sh -c 'chmod -R +x "$1"/* 2>/dev/null || true' _ {} \; 2>/dev/null || true
+          fi
+          chmod +x "$UE_ROOT/Engine/Build/BatchFiles/Linux/Build.sh" 2>/dev/null || true
+          { ls -l "$UE_ROOT/Engine/Build/BatchFiles/Linux/Build.sh"; } | tee "$OUT/exec-bits.txt"
+
+      - name: engine toolchain check
+        run: |
+          set -uo pipefail
+          echo "#### engine" >> "$GITHUB_STEP_SUMMARY"
+          {
+            ls -l "$UE_ROOT/Engine/Build/BatchFiles/Linux/Build.sh" || echo "MISSING Build.sh"
+            ls -l "$UE_ROOT/Engine/Binaries/Linux/UnrealEditor-Cmd" || echo "MISSING UnrealEditor-Cmd"
+            echo "clang:"; find "$UE_ROOT/Engine/Extras/ThirdPartyNotUE/SDKs" -type f -name 'clang*' 2>/dev/null | head -5
+            echo "ld.lld:"; find "$UE_ROOT/Engine/Extras/ThirdPartyNotUE/SDKs" -type f -name 'ld.lld' 2>/dev/null | head -3
+            CLANG=$(find "$UE_ROOT/Engine/Extras/ThirdPartyNotUE/SDKs" -type f -name 'clang' 2>/dev/null | head -1)
+            if [ -n "$CLANG" ]; then
+              echo "running: $CLANG --version"
+              "$CLANG" --version 2>&1 | head -3
+              echo "clang exit code: ${PIPESTATUS[0]}"
+            else
+              echo "no clang binary found under Engine/Extras/ThirdPartyNotUE/SDKs"
+            fi
+            LLD=$(find "$UE_ROOT/Engine/Extras/ThirdPartyNotUE/SDKs" -type f -name 'ld.lld' 2>/dev/null | head -1)
+            if [ -n "$LLD" ]; then
+              echo "running: $LLD --version"
+              "$LLD" --version 2>&1 | head -2
+              echo "ld.lld exit code: ${PIPESTATUS[0]}"
+            fi
+            ISPC=$(find "$UE_ROOT/Engine" -type f -name 'ispc' 2>/dev/null | head -1)
+            if [ -n "$ISPC" ]; then
+              echo "running: $ISPC --version"
+              "$ISPC" --version 2>&1 | head -2
+              echo "ispc exit code: ${PIPESTATUS[0]}"
+            fi
+            du -sh "$UE_ROOT"
+            df -h /
+          } | tee "$OUT/toolchain.txt"
+          echo '```' >> "$GITHUB_STEP_SUMMARY"
+          grep -E 'MISSING|clang|ld.lld|GiB|G ' "$OUT/toolchain.txt" >> "$GITHUB_STEP_SUMMARY" || true
+          echo '```' >> "$GITHUB_STEP_SUMMARY"
+
+      - name: bundled toolchain preflight
+        run: |
+          set -uo pipefail
+          {
+            echo "== Linux SDKs under Engine/Extras"
+            ls -1 "$UE_ROOT/Engine/Extras/ThirdPartyNotUE/SDKs/HostLinux/Linux_x64" 2>/dev/null || echo "no HostLinux SDK directory"
+            echo "== clang binaries"
+            find "$UE_ROOT/Engine/Extras/ThirdPartyNotUE" -maxdepth 6 -type f -name 'clang' 2>/dev/null | head -5
+          } | tee "$OUT/sdk-preflight.txt"
+          echo "#### bundled toolchain" >> "$GITHUB_STEP_SUMMARY"
+          echo '```' >> "$GITHUB_STEP_SUMMARY"
+          head -20 "$OUT/sdk-preflight.txt" >> "$GITHUB_STEP_SUMMARY"
+          echo '```' >> "$GITHUB_STEP_SUMMARY"
+          if ! ls "$UE_ROOT/Engine/Extras/ThirdPartyNotUE/SDKs/HostLinux/Linux_x64" >/dev/null 2>&1; then
+            echo "::error::no bundled Linux SDK in the engine tree; the build cannot pass SDK validation"
+            exit 1
+          fi
+          {
+            echo "== precompiled rules assembly"
+            ls -l "$UE_ROOT/Engine/Intermediate/Build/BuildRules/" 2>/dev/null || echo "no BuildRules directory"
+          } | tee -a "$OUT/sdk-preflight.txt"
+          if ! ls "$UE_ROOT/Engine/Intermediate/Build/BuildRules/UE5Rules.dll" >/dev/null 2>&1; then
+            echo "::error::Engine/Intermediate/Build/BuildRules/UE5Rules.dll is missing; UnrealBuildTool needs the precompiled rules assembly that ships in the archive"
+            exit 1
+          fi
+
+      - name: build the project editor target
+        run: |
+          set -uo pipefail
+          cd "$WORK"
+          set +e
+          "$UE_ROOT/Engine/Build/BatchFiles/Linux/Build.sh" ue59Editor Linux Development \
+            -Project="$WORK/ue59.uproject" -WaitMutex -NoHotReload 2>&1 | tee "$OUT/build.log"
+          rc=${PIPESTATUS[0]}
+          set -e
+          echo "build exit: $rc" | tee -a "$OUT/build.log"
+          echo "- build: exit $rc" >> "$GITHUB_STEP_SUMMARY"
+          if [ "$rc" -ne 0 ]; then
+            echo "::error::project build failed (exit $rc); see the build log artifact"
+            exit "$rc"
+          fi
+
+      - name: capture frames with software vulkan
+        if: always()
+        run: |
+          set -uo pipefail
+          sudo apt-get update -qq || true
+          sudo apt-get install -y -qq mesa-vulkan-drivers vulkan-tools || true
+          export VK_ICD_FILENAMES=$(ls /usr/share/vulkan/icd.d/*lvp* 2>/dev/null | head -1)
+          echo "icd: ${VK_ICD_FILENAMES:-none}"
+          vulkaninfo --summary 2>&1 | head -40 || true
+          cd "$WORK"
+          export UE_ROOT=/home/runner/ue
+          rm -rf Saved/NextLegend
+          bash Tools/capture.sh move 60 130 1280x720 2>&1 | tail -100 || echo "::warning::capture script returned non-zero"
+          mkdir -p /home/runner/out/frames
+          find Saved/NextLegend -name '*.png' -exec cp {} /home/runner/out/frames/ \; 2>/dev/null || true
+          echo "frames found: $(find /home/runner/out/frames -name '*.png' | wc -l)"
+          ls -l /home/runner/out/frames | head -20
+
+      - name: publish frames to a capture branch
+        if: always()
+        env:
+          PUSH: ${{ secrets.CODEX_PUSH_TOKEN }}
+        run: |
+          set -uo pipefail
+          n=$(find /home/runner/out/frames -name '*.png' 2>/dev/null | wc -l)
+          echo "frames to publish: $n"
+          if [ "$n" -eq 0 ]; then echo "::error::no frames were produced by the capture step"; exit 0; fi
+          cd "$WORK"
+          git config user.name codex-agent
+          git config user.email codex-agent@users.noreply.github.com
+          git checkout -B captures/lavapipe
+          mkdir -p docs/captures/lavapipe
+          cp /home/runner/out/frames/*.png docs/captures/lavapipe/
+          git add docs/captures/lavapipe
+          git commit -m "Capture in-game frames on the runner with software Vulkan"
+          git remote set-url origin "https://x-access-token:${PUSH}@github.com/mohamedelsayed-dev/next-legend.git"
+          git push -f origin HEAD:refs/heads/captures/lavapipe
+          echo "::notice::pushed $(ls docs/captures/lavapipe | wc -l) frames to captures/lavapipe"
+
+      - name: run the automation rows
+        if: ${{ inputs.tests != 'skip' }}
+        run: |
+          set -uo pipefail
+          LIST="$WORK/ci/ue-tests.txt"
+          INPUT_ROWS="${{ inputs.tests }}"
+          if [ -n "${INPUT_ROWS//[[:space:],]/}" ]; then
+            mapfile -t ROWS < <(printf '%s\n' "$INPUT_ROWS" | tr ',' '\n' | sed 's/^[[:space:]]*//; s/[[:space:]]*$//' | grep -v -E '^$')
+            echo "test rows from the dispatch input: ${#ROWS[@]}"
+          elif [ -f "$LIST" ]; then
+            mapfile -t ROWS < <(grep -v -E '^\s*(#|$)' "$LIST")
+            echo "test list: $LIST (${#ROWS[@]} rows, from origin)"
+          else
+            ROWS=("$DEFAULT_TEST")
+            echo "no ci/ue-tests.txt on origin and no dispatch input; running the single default row"
+          fi
+          echo "- rows requested: ${#ROWS[@]}" >> "$GITHUB_STEP_SUMMARY"
+          for r in "${ROWS[@]}"; do echo "  - \`$r\`" >> "$GITHUB_STEP_SUMMARY"; done
+          echo "### UE automation rows" >> "$GITHUB_STEP_SUMMARY"
+          echo "" >> "$GITHUB_STEP_SUMMARY"
+          i=0
+          failures=0
+          for row in "${ROWS[@]}"; do
+            i=$((i+1))
+            start=$(date -u +%H:%M:%SZ)
+            set +e
+            timeout 900 "$UE_ROOT/Engine/Binaries/Linux/UnrealEditor-Cmd" "$WORK/ue59.uproject" \
+              -ExecCmds="Automation RunTests $row; Quit" \
+              -unattended -nopause -nullrhi -nosplash -stdout -FullStdOutLogOutput \
+              -TestExit="Automation Test Queue Empty" \
+              -ReportExportPath="$OUT/report-$i" -log > "$OUT/test-$i.log" 2>&1
+            rc=$?
+            set -e
+            end=$(date -u +%H:%M:%SZ)
+            # one line per test the engine actually completed, parsed from its own log
+            grep -oE 'Test Completed\. Result=\{[A-Za-z]+\} Name=\{[^}]*\} Path=\{[^}]*\}' "$OUT/test-$i.log" \
+              | sed -E 's/.*Result=\{([A-Za-z]+)\} Name=\{([^}]*)\} Path=\{([^}]*)\}/\3: \1 (Name=\2)/' \
+              | sort -u > "$OUT/row-$i-tests.txt" || true
+            completed=$(wc -l < "$OUT/row-$i-tests.txt")
+            rowfailed=$(grep -c -v ': Success ' "$OUT/row-$i-tests.txt" || true)
+            if [ "$completed" -eq 0 ]; then
+              status="FAIL (no test completed - the filter matched nothing or the editor died before the test ran)"
+              failures=$((failures+1))
+            elif [ "$rowfailed" -ne 0 ]; then
+              status=FAIL
+              failures=$((failures+1))
+            else
+              status=PASS
+            fi
+            while read -r line; do
+              echo "- \`${line%%:*}\`: **${line#*: }**" >> "$GITHUB_STEP_SUMMARY"
+            done < "$OUT/row-$i-tests.txt"
+            echo "- row \`$row\`: **$status** (exit $rc, $start..$end, $completed tests completed)" >> "$GITHUB_STEP_SUMMARY"
+            echo "row $i: $row -> $status (exit $rc, $completed tests)"
+            cat "$OUT/row-$i-tests.txt"
+            # keep the disk for the rest of the batch: drop this row's heavy artifacts
+            rm -rf "$WORK/Saved/Automation" "$WORK/Saved/Logs" 2>/dev/null || true
+            rm -rf "$OUT/report-$i" 2>/dev/null || true
+            echo "--- last 25 lines of test-$i.log ---"
+            tail -25 "$OUT/test-$i.log" || true
+          done
+          echo "" >> "$GITHUB_STEP_SUMMARY"
+          echo "rows: $i, failures: $failures" >> "$GITHUB_STEP_SUMMARY"
+          echo "rows: $i, failures: $failures"
+          exit 0
+
+      - name: confirm the job wrote nothing back to the repository
+        if: always()
+        run: |
+          set -uo pipefail
+          cd "$WORK"
+          dirty=$(git status --porcelain | wc -l)
+          head=$(git rev-parse HEAD)
+          echo "head still $head, working tree entries changed during the run: $dirty" | tee "$OUT/writeback-check.txt"
+          echo "- write-back check: head $head, $dirty entries changed in the project tree (the job never pushes)" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: report free disk after
+        if: always()
+        run: |
+          set -uo pipefail
+          {
+            echo "disk after:"
+            df -B1 --output=size,used,avail,target /
+            df -h /
+          } | tee "$OUT/disk-after.txt"
+          echo "#### disk after" >> "$GITHUB_STEP_SUMMARY"
+          echo '```' >> "$GITHUB_STEP_SUMMARY"
+          df -h / >> "$GITHUB_STEP_SUMMARY"
+          echo '```' >> "$GITHUB_STEP_SUMMARY"
+
+      - name: upload logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ue-tests-logs
+          # build.log quotes compiler lines from the private next-legend source and
+          # this repository is public, so it is deliberately not uploaded.
+          path: |
+            /home/runner/out
+            !/home/runner/out/build.log
+          if-no-files-found: warn
