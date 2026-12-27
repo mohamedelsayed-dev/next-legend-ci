@@ -93,6 +93,8 @@ jobs:
             echo
             echo "Merge one at a time, in that order, and commit each merge. Where two branches change the same code, resolve the conflict by hand so that both behaviours survive: read both sides, keep both intents, and never take one side wholesale. Never discard a branch's work to make a conflict go away. If two branches genuinely cannot both be true, keep both behaviours behind a clear condition and say so in your answer."
             echo
+            echo "Push as you go: after every merge commit run git push origin HEAD:refs/heads/$MERGE_BRANCH, so a wave this long never loses finished merges if the turn ends early. Do not batch the pushes to the end."
+            echo
             echo "Rails: this is branch $MERGE_BRANCH only; nothing into main, never force-push, no pull request. Do not run the engine or the automation suite - a separate run builds and tests the merged tree. Leave the tree committed and clean when you finish."
             echo
             echo "Answer in at most eight lines: each branch merged, the files you had to resolve by hand, and anything you could not reconcile."
