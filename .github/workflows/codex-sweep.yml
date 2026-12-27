@@ -1,10 +1,10 @@
 name: codex-sweep
 
 # One run takes every remaining row from the review, in order. One commit per row,
-# each row's audit line changed in its own commit, and the branch is pushed after
-# every row so a timeout at row 60 leaves rows 1-59 on the branch. A rejected push
-# is rebased and retried, and a row that still cannot push is named and skipped
-# rather than ending the run.
+# each row's audit line changed in its own commit, and nothing is pushed until the
+# run is done: a single push at the end moves every commit this run made. That push
+# step runs even when a row fails or the job hits its timeout, so work already
+# committed still lands. A rejected push is rebased and retried once.
 
 on:
   workflow_dispatch:
@@ -73,7 +73,7 @@ jobs:
           mkdir -p "$CODEX_HOME"
           printf '%s' "$CODEX_AUTH_JSON" > "$CODEX_HOME/auth.json"
 
-      - name: build the rows, one commit and one push each
+      - name: build the rows, one commit each
         env:
           ROWS: ${{ inputs.rows }}
           MAX_MINUTES: ${{ inputs.max_minutes }}
@@ -85,7 +85,6 @@ jobs:
           for ROW in "${LIST[@]}"; do
             ROW="$(echo "$ROW" | tr -d '[:space:]')"
             [ -z "$ROW" ] && continue
-            git pull --rebase --autostash origin "$BRANCH" >/dev/null 2>&1 || echo "::warning::pull before row $ROW did not apply cleanly"
             if git log --oneline -500 | grep -qE "^[0-9a-f]+ ${ROW}[ :]"; then
               echo "::notice::row $ROW already has a commit on $BRANCH, skipping"
               continue
@@ -106,27 +105,38 @@ jobs:
               git add -A
               git commit -m "$ROW $(git diff --cached --name-only | head -1) audit and code for row $ROW" || true
             fi
-            if [ -n "$(git rev-list "origin/$BRANCH..HEAD" 2>/dev/null)" ]; then
-              if git push origin "HEAD:refs/heads/$BRANCH"; then
-                echo "::notice::pushed row $ROW as $(git rev-parse --short HEAD)"
-              else
-                echo "::warning::push rejected at row $ROW, rebasing and retrying"
-                git pull --rebase --autostash origin "$BRANCH" || echo "::warning::rebase after rejection failed for row $ROW"
-                if git push origin "HEAD:refs/heads/$BRANCH"; then
-                  echo "::notice::pushed row $ROW as $(git rev-parse --short HEAD) after rebase"
-                else
-                  echo "::warning::row $ROW could not be pushed and is being left for the next run"
-                fi
-              fi
-            else
-              echo "::notice::row $ROW produced no commit"
-            fi
-            git log --oneline -3
+            echo "::notice::row $ROW done, head is $(git rev-parse --short HEAD)"
+            git log --oneline -1
           done
+
+      - name: push the run's commits
+        if: always()
+        env:
+          BRANCH: ${{ inputs.branch }}
+        run: |
+          set -uo pipefail
+          cd "$WORK" || exit 0
+          git config user.name "codex-agent"
+          git config user.email "codex-agent@users.noreply.github.com"
+          COUNT="$(git rev-list --count "origin/$BRANCH..HEAD" 2>/dev/null || echo 0)"
+          echo "commits this run made: $COUNT"
+          if [ "$COUNT" = "0" ]; then echo "::notice::no new commits to push"; exit 0; fi
+          if git push origin "HEAD:refs/heads/$BRANCH"; then
+            echo "::notice::pushed $COUNT commits, tip $(git rev-parse --short HEAD)"
+            exit 0
+          fi
+          echo "::warning::push rejected, rebasing onto origin/$BRANCH and retrying once"
+          git pull --rebase --autostash origin "$BRANCH" || echo "::warning::rebase did not apply cleanly"
+          if git push origin "HEAD:refs/heads/$BRANCH"; then
+            echo "::notice::pushed $COUNT commits after rebase, tip $(git rev-parse --short HEAD)"
+          else
+            echo "::error::could not push this run's commits"
+            exit 1
+          fi
 
       - name: summary
         if: always()
         run: |
           cd "$WORK" || exit 0
           echo "## sweep finished" >> "$GITHUB_STEP_SUMMARY"
-          git log --oneline -30 >> "$GITHUB_STEP_SUMMARY" || true
+          git log --oneline -40 >> "$GITHUB_STEP_SUMMARY" || true
