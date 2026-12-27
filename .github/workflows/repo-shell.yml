@@ -43,6 +43,6 @@ jobs:
           {
             echo "ref: $(git rev-parse --short HEAD) $(git log -1 --format=%s)"
             echo '```'
-            bash -c "$CMD" 2>&1 | head -400
+            bash -c "$CMD" 2>&1 | head -1600
             echo '```'
           } | tee -a "$GITHUB_STEP_SUMMARY"
