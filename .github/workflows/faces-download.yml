@@ -56,7 +56,15 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p /home/runner/pack
-          printf '%s\n' "$SHAREMODS" | grep -oE 'https://sharemods\.com/[^ ]+\.html' > /home/runner/pack/pages.txt
+          python3 - <<'PY' > /home/runner/pack/pages.txt
+          import os, re
+          raw = os.environ.get("SHAREMODS", "")
+          parts = [p.strip() for p in raw.split("https://") if p.strip()]
+          for p in parts:
+              u = "https://" + p
+              if "sharemods.com/" in u:
+                  print(u)
+          PY
           echo "pages: $(wc -l < /home/runner/pack/pages.txt)"
           cat /home/runner/pack/pages.txt
           python3 - <<'PY'
