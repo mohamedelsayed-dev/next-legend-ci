@@ -48,15 +48,15 @@ jobs:
           fetch-depth: 0
 
       - name: fetch the extracted face tree
-        env:
-          GH_TOKEN: ${{ secrets.CODEX_PUSH_TOKEN }}
-          RUN_ID: ${{ inputs.run_id }}
-          ARTIFACT: ${{ inputs.artifact_name }}
-        run: |
-          set -euo pipefail
-          mkdir -p "$FACES"
-          gh run download "$RUN_ID" --repo mohamedelsayed-dev/next-legend-ci -n "$ARTIFACT" -D "$FACES"
-          du -sh "$FACES"
+        uses: dawidd6/action-download-artifact@v6
+        with:
+          github_token: ${{ secrets.CODEX_PUSH_TOKEN }}
+          repo: mohamedelsayed-dev/next-legend-ci
+          workflow: faces-download.yml
+          run_id: ${{ inputs.run_id }}
+          name: ${{ inputs.artifact_name }}
+          path: /home/runner/faces
+          if_no_artifact_found: fail
 
       - name: inventory the tree
         run: |
@@ -94,33 +94,28 @@ jobs:
 
       - name: build the faces with codex
         env:
-          TASK: ${{ inputs.task }}
           MAX_MINUTES: ${{ inputs.max_minutes }}
           BRANCH: ${{ inputs.branch }}
         run: |
           set -uo pipefail
           ulimit -c 0 || true
           cd "$WORK"
-          {
-            printf '%s\n' "${TASK:-Build every catalog player's face from the extracted pack tree.}"
-            echo
-            echo "You are working in a checkout of the Next Legend repository on branch $BRANCH."
-            echo "The face pack is already downloaded, unrarred and extracted for you at $FACES. Do not download anything; do not touch sharemods or any website."
-            echo
-            echo "Tools already on this branch, all proved:"
-            echo "- Tools/faces/crosswalk.py builds the player to face-id crosswalk."
-            echo "- Tools/faces/batch.py --crosswalk <csv> --tree <dir> --out <dir> builds each face to glTF plus base.png."
-            echo "- Tools/faces/check.py --manifest <csv> --fmdl-dir <dir> is the gate; a face that fails it does not get committed."
-            echo "- Tools/faces/cpk.py and fpk.py read CPK and Fox Package containers if the tree still holds containers."
-            echo
-            echo "Rules:"
-            echo "- Real faces only, from the pack tree at $FACES. Never invent, generate or stand in a face. A generated face is a failure."
-            echo "- Commit only faces that pass check.py, into Content/NextLegend/Faces/Built/, one folder per player, and update manifest.csv."
-            echo "- One commit per batch of faces that pass. Say the built and failed counts in each commit message."
-            echo "- Leave the tree committed and clean. Push is done by the next step."
-            echo
-            echo "Answer in at most ten lines: how many faces the tree holds, how many players you built, how many passed the gate, how many failed, and anything you could not do."
-          } > /home/runner/brief.txt
+          cat > /home/runner/brief.txt <<BRIEF
+          Build faces for every catalog player from the extracted pack tree.
+          You are working in a checkout of the Next Legend repository on branch $BRANCH.
+          The face pack is already downloaded, unrarred and extracted for you at $FACES. Do not download anything; do not touch sharemods or any website.
+          Tools already on this branch, all proved:
+          - Tools/faces/crosswalk.py builds the player to face-id crosswalk.
+          - Tools/faces/batch.py --crosswalk <csv> --tree <dir> --out <dir> builds each face to glTF plus base.png.
+          - Tools/faces/check.py --manifest <csv> --fmdl-dir <dir> is the gate; a face that fails it does not get committed.
+          - Tools/faces/cpk.py and fpk.py read CPK and Fox Package containers if the tree still holds containers.
+          Rules:
+          - Real faces only, from the pack tree at $FACES. Never invent, generate or stand in a face. A generated face is a failure.
+          - Commit only faces that pass check.py, into Content/NextLegend/Faces/Built/, one folder per player, and update manifest.csv.
+          - One commit per batch of faces that pass. Say the built and failed counts in each commit message.
+          - Leave the tree committed and clean. Push is done by the next step.
+          Answer in at most ten lines: how many faces the tree holds, how many players you built, how many passed the gate, how many failed, and anything you could not do.
+          BRIEF
           timeout "$(( MAX_MINUTES * 60 ))" codex exec --dangerously-bypass-approvals-and-sandbox --skip-git-repo-check --model gpt-6.3-astra --effort medium --verbosity low --no-subagents --no-read-memories --web-search disabled - < /home/runner/brief.txt 2>&1 | tee "$OUT/codex.log"
           echo "codex finished"
 
