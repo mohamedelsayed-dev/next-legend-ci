@@ -1,0 +1,66 @@
+name: apply-lost
+
+# Re-applies commits that no ref points at any more, by pulling each commit's patch
+# from the GitHub API and running git am, so the work comes back without a rebuild.
+
+on:
+  workflow_dispatch:
+    inputs:
+      branch:
+        description: "Branch to apply the patches onto"
+        required: true
+        default: "build/completeness-audit"
+      shas:
+        description: "Commit shas to re-apply, oldest first, space separated"
+        required: true
+
+permissions:
+  contents: read
+
+jobs:
+  apply:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: mohamedelsayed-dev/next-legend
+          token: ${{ secrets.CODEX_PUSH_TOKEN }}
+          path: proj
+          ref: ${{ inputs.branch }}
+          fetch-depth: 0
+
+      - name: re-apply each patch
+        env:
+          GH_TOKEN: ${{ secrets.CODEX_PUSH_TOKEN }}
+          SHAS: ${{ inputs.shas }}
+        run: |
+          set -uo pipefail
+          cd proj
+          git config user.name "codex-agent"
+          git config user.email "codex-agent@users.noreply.github.com"
+          OK=""
+          BAD=""
+          for sha in $SHAS; do
+            echo "== $sha"
+            if gh api -H "Accept: application/vnd.github.patch" "repos/mohamedelsayed-dev/next-legend/commits/$sha" > "/tmp/$sha.patch" 2>/tmp/$sha.err; then
+              if git am -3 "/tmp/$sha.patch"; then
+                echo "applied $sha"
+                OK="$OK $sha"
+              else
+                git am --abort || true
+                echo "CONFLICT $sha"
+                BAD="$BAD $sha(conflict)"
+              fi
+            else
+              echo "API FAILED $sha"
+              cat /tmp/$sha.err || true
+              BAD="$BAD $sha(api)"
+            fi
+          done
+          echo "#### applied" >> "$GITHUB_STEP_SUMMARY"
+          echo "$OK" >> "$GITHUB_STEP_SUMMARY"
+          echo "#### failed" >> "$GITHUB_STEP_SUMMARY"
+          echo "$BAD" >> "$GITHUB_STEP_SUMMARY"
+          git log --oneline -10
+          git push origin "HEAD:${{ inputs.branch }}"
