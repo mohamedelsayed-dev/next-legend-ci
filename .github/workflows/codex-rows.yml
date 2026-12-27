@@ -1,0 +1,120 @@
+name: codex-rows
+
+# One Codex session with full control of the row work. It decides the shape: how
+# many sessions, branches and merges it uses. The run pushes the work branch at the
+# end even when the session fails, so committed work still lands.
+
+on:
+  workflow_dispatch:
+    inputs:
+      branch:
+        description: "Branch this session works on"
+        required: true
+        default: "rows/full"
+      base:
+        description: "Branch to start from"
+        required: true
+        default: "build/completeness-audit"
+      rows:
+        description: "Named rows as 'ID file:line; ID file:line'"
+        required: true
+      max_minutes:
+        description: "Wall-clock limit for the session"
+        required: false
+        default: "180"
+
+permissions:
+  contents: write
+  actions: write
+
+concurrency:
+  group: codex-rows-${{ github.run_id }}
+  cancel-in-progress: false
+
+env:
+  WORK: ${{ github.workspace }}/proj
+  OUT: /home/runner/out
+  CODEX_HOME: /home/runner/.codex
+
+jobs:
+  full:
+    runs-on: ubuntu-latest
+    timeout-minutes: 210
+    steps:
+      - name: checkout the base branch
+        uses: actions/checkout@v4
+        with:
+          repository: mohamedelsayed-dev/next-legend
+          token: ${{ secrets.CODEX_PUSH_TOKEN }}
+          path: proj
+          ref: ${{ inputs.base }}
+          fetch-depth: 0
+
+      - name: create the work branch
+        run: |
+          set -euo pipefail
+          cd "$WORK"
+          git config user.name "codex-agent"
+          git config user.email "codex-agent@users.noreply.github.com"
+          git checkout -B "${{ inputs.branch }}"
+          echo "branch ${{ inputs.branch }} from $(git rev-parse --short HEAD)"
+          mkdir -p "$OUT"
+
+      - name: install the codex cli
+        run: |
+          set -euo pipefail
+          npm i -g @openai/codex
+          codex --version
+
+      - name: write the codex auth file from the secret
+        env:
+          CODEX_AUTH_JSON: ${{ secrets.CODEX_AUTH_JSON }}
+        run: |
+          set -euo pipefail
+          umask 077
+          if [ -z "${CODEX_AUTH_JSON:-}" ]; then echo "::error::CODEX_AUTH_JSON is not set"; exit 1; fi
+          mkdir -p "$CODEX_HOME"
+          printf '%s' "$CODEX_AUTH_JSON" > "$CODEX_HOME/auth.json"
+
+      - name: one codex session with full control
+        env:
+          MAX_MINUTES: ${{ inputs.max_minutes }}
+          ROWS: ${{ inputs.rows }}
+          GH_TOKEN: ${{ secrets.CODEX_PUSH_TOKEN }}
+          GH_TOKEN_CI: ${{ github.token }}
+          CI_REPO: ${{ github.repository }}
+        run: |
+          set -uo pipefail
+          cd "$WORK"
+          printf '%s\n' "You have full control of this repository and its workflows. Finish these named rows in COMPLETENESS-AUDIT.md: $ROWS . For each one: open the file and lines given, implement the missing work so the gap is closed, change that row's line in the audit doc to satisfied with the evidence naming the code you changed, and commit that row on its own with the row id in the message. Work until none of the named rows is short of satisfied. Use whatever shape you choose - as many parallel sessions or branches as you want, merging them yourself into build/completeness-audit. Never main. Do not touch any row that is not in the list." > /home/runner/brief.txt
+          echo "GH_TOKEN is set for pushing to next-legend; GH_TOKEN_CI (GITHUB_TOKEN, actions write) works on $CI_REPO for gh workflow run."
+          timeout "$(( MAX_MINUTES * 60 ))" codex exec --dangerously-bypass-approvals-and-sandbox --skip-git-repo-check --model gpt-6.3-astra --effort low --verbosity low --no-subagents --no-read-memories --web-search disabled - < /home/runner/brief.txt 2>&1 | tee "$OUT/codex-full.log" || echo "::warning::the codex session ended with a non-zero status"
+          git log --oneline -40
+
+      - name: push the work branch
+        if: always()
+        env:
+          WORK_BRANCH: ${{ inputs.branch }}
+        run: |
+          set -uo pipefail
+          cd "$WORK" || exit 0
+          git config user.name "codex-agent"
+          git config user.email "codex-agent@users.noreply.github.com"
+          if git ls-remote --exit-code --heads origin "$WORK_BRANCH" >/dev/null 2>&1; then
+            COUNT="$(git rev-list --count "origin/$WORK_BRANCH..HEAD")"
+            echo "commits ahead of origin/$WORK_BRANCH: $COUNT"
+            if [ "$COUNT" = "0" ]; then echo "::notice::nothing new on $WORK_BRANCH"; exit 0; fi
+          else
+            echo "origin/$WORK_BRANCH does not exist yet; pushing HEAD"
+          fi
+          if git push -u origin "HEAD:refs/heads/$WORK_BRANCH"; then
+            echo "::notice::pushed to $WORK_BRANCH, tip $(git rev-parse --short HEAD)"
+            exit 0
+          fi
+          git pull --rebase --autostash origin "$WORK_BRANCH" || echo "::warning::rebase did not apply cleanly"
+          if git push -u origin "HEAD:refs/heads/$WORK_BRANCH"; then
+            echo "::notice::pushed to $WORK_BRANCH after rebase"
+          else
+            echo "::error::could not push $WORK_BRANCH"
+            exit 1
+          fi
