@@ -38,6 +38,7 @@ jobs:
         env:
           CMD: ${{ inputs.cmd }}
           AUTH: ${{ secrets.CODEX_AUTH_JSON }}
+          UE: ${{ secrets.UE_ZIP_URL }}
         run: |
           cd proj || exit 1
           {
