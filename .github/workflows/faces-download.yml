@@ -3,7 +3,11 @@ name: faces-download
 # Download lane: no Codex, no model. Resolves the ShareMods pages with the
 # proved curl_cffi route, pulls each archive, unrars it, extracts every CRIWARE
 # CPK with Tools/faces/cpk.py, and uploads the extracted face tree as an
-# artifact. The build lane consumes that artifact and does the building.
+# artifact. The build lane consumes that artifact.
+#
+# This lane fails loudly. No direct links, no archives, no CPK, or an empty face
+# tree each exit non-zero with the reason, so a green run always means a real
+# artifact exists.
 
 on:
   workflow_dispatch:
@@ -53,31 +57,40 @@ jobs:
           set -euo pipefail
           mkdir -p /home/runner/pack
           printf '%s\n' "$SHAREMODS" | grep -oE 'https://sharemods\.com/[^ ]+\.html' > /home/runner/pack/pages.txt
+          echo "pages: $(wc -l < /home/runner/pack/pages.txt)"
           cat /home/runner/pack/pages.txt
           python3 - <<'PY'
-          import re, time
+          import re, sys, time
           from curl_cffi import requests as cr
           pages = [l.strip() for l in open("/home/runner/pack/pages.txt") if l.strip()]
           out = open("/home/runner/pack/direct.txt", "w")
           for sm in pages:
-              s = cr.Session(impersonate="chrome")
-              r = s.get(sm, timeout=60)
-              m = re.search(r'<form name="F1"[^>]*>(.*?)</form>', r.text, re.S)
-              if not m:
-                  print("no form on", sm, r.status_code)
-                  continue
-              fields = dict(re.findall(r'<input type="hidden" name="([^"]+)" value="([^"]*)"', m.group(1)))
-              time.sleep(4)
-              r2 = s.post(sm, data=fields, timeout=90, headers={"Referer": sm})
-              u = re.findall(r'(https://dn\d*\.sharemods\.com[^"\s<>]+)', r2.text)
-              if not u:
-                  print("no link on", sm, r2.status_code)
-                  continue
-              print("resolved", sm, "to", u[0][:80])
-              out.write(u[0] + "\n")
+              try:
+                  s = cr.Session(impersonate="chrome")
+                  r = s.get(sm, timeout=60)
+                  print("page", sm, "status", r.status_code, "bytes", len(r.text))
+                  m = re.search(r'<form name="F1"[^>]*>(.*?)</form>', r.text, re.S)
+                  if not m:
+                      print("NOFORM", sm)
+                      continue
+                  fields = dict(re.findall(r'<input type="hidden" name="([^"]+)" value="([^"]*)"', m.group(1)))
+                  print("form fields:", sorted(fields.keys()))
+                  time.sleep(4)
+                  r2 = s.post(sm, data=fields, timeout=90, headers={"Referer": sm})
+                  print("post status", r2.status_code, "bytes", len(r2.text))
+                  u = re.findall(r'(https://dn\d*\.sharemods\.com[^"\s<>]+)', r2.text)
+                  if not u:
+                      print("NOLINK", sm)
+                      continue
+                  print("resolved", sm, "to", u[0][:90])
+                  out.write(u[0] + "\n")
+              except Exception as e:
+                  print("EXC", sm, type(e).__name__, str(e)[:200])
           out.close()
           PY
-          wc -l /home/runner/pack/direct.txt
+          n=$(wc -l < /home/runner/pack/direct.txt || echo 0)
+          echo "direct links: $n" >> "$GITHUB_STEP_SUMMARY"
+          if [ "$n" -lt 1 ]; then echo "::error::no direct sharemods links resolved"; exit 1; fi
 
       - name: download the archives
         run: |
@@ -85,9 +98,13 @@ jobs:
           cd /home/runner/pack
           while read -r u; do
             echo "downloading $u"
-            curl -fL --retry 3 --retry-delay 5 --max-time 5400 -O -J "$u" || echo "failed: $u"
+            curl -fL --retry 3 --retry-delay 5 --max-time 5400 -O -J "$u"
           done < direct.txt
           ls -l
+          got=$(ls -1 *.rar 2>/dev/null | wc -l)
+          echo "archives: $got" >> "$GITHUB_STEP_SUMMARY"
+          ls -l *.rar >> "$GITHUB_STEP_SUMMARY" 2>/dev/null || true
+          if [ "$got" -lt 1 ]; then echo "::error::no archive downloaded"; exit 1; fi
 
       - name: unrar
         run: |
@@ -96,10 +113,13 @@ jobs:
           for f in /home/runner/pack/*.rar; do
             [ -e "$f" ] || continue
             echo "== $f"
-            unrar x -o+ -idq "$f" /home/runner/pack/x/ || echo "unrar failed: $f"
+            unrar x -o+ -idq "$f" /home/runner/pack/x/
           done
-          du -sh /home/runner/pack/x
-          find /home/runner/pack/x \( -iname '*.cpk' -o -iname '*.fpk' \) | head -40
+          du -sh /home/runner/pack/x >> "$GITHUB_STEP_SUMMARY"
+          cpk=$(find /home/runner/pack/x -iname '*.cpk' | wc -l)
+          echo "cpk files: $cpk" >> "$GITHUB_STEP_SUMMARY"
+          find /home/runner/pack/x \( -iname '*.cpk' -o -iname '*.fpk' \) >> "$GITHUB_STEP_SUMMARY" || true
+          if [ "$cpk" -lt 1 ]; then echo "::error::no cpk found after unrar"; exit 1; fi
 
       - name: extract the face trees
         run: |
@@ -107,11 +127,13 @@ jobs:
           mkdir -p /home/runner/faces
           find /home/runner/pack/x -iname '*.cpk' | while read -r c; do
             echo "== $c"
-            python3 "$WORK/Tools/faces/cpk.py" list "$c" | head -5 || true
-            python3 "$WORK/Tools/faces/cpk.py" extract "$c" /home/runner/faces || echo "extract failed: $c"
+            python3 "$WORK/Tools/faces/cpk.py" list "$c" | head -5
+            python3 "$WORK/Tools/faces/cpk.py" extract "$c" /home/runner/faces
           done
-          du -sh /home/runner/faces
-          ls /home/runner/faces | head -20
+          du -sh /home/runner/faces >> "$GITHUB_STEP_SUMMARY"
+          n=$(find /home/runner/faces -iname '*.fmdl' | wc -l)
+          echo "fmdl files: $n" >> "$GITHUB_STEP_SUMMARY"
+          if [ "$n" -lt 1 ]; then echo "::error::face tree is empty"; exit 1; fi
 
       - uses: actions/upload-artifact@v4
         with:
