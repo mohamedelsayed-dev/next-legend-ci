@@ -17,6 +17,10 @@ on:
         description: "Wall-clock limit for each branch's build and test"
         required: false
         default: "25"
+      engine_url:
+        description: "Optional fresh engine zip link; overrides the UE_ZIP_URL secret for this run"
+        required: false
+        default: ""
 
 permissions:
   contents: read
@@ -50,7 +54,7 @@ jobs:
 
       - name: extract the engine from UE_ZIP_URL
         env:
-          UE_ZIP_URL: ${{ secrets.UE_ZIP_URL }}
+          UE_ZIP_URL: ${{ inputs.engine_url || secrets.UE_ZIP_URL }}
         run: |
           set -euo pipefail
           if [ -z "${UE_ZIP_URL:-}" ]; then
