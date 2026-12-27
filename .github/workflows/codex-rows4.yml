@@ -146,6 +146,19 @@ jobs:
           PYEOF
           git add COMPLETENESS-AUDIT.md
           git -c user.name=codex-agent -c user.email=codex-agent@users.noreply.github.com commit -m "Regenerate the coverage line from the row table" || echo "coverage line already current"
+      - name: count session tool calls
+        if: always()
+        run: |
+          LOG=/home/runner/out/codex-session.log
+          {
+            echo "## session line counts"
+            echo "- total lines: $(wc -l < \"$LOG\" 2>/dev/null || echo 0)"
+            for p in '^exec' 'apply_patch' 'shell' '^read' 'grep' 'sed -n' 'git ' 'cmake' 'build' 'test'; do
+              echo "- matching $p: $(grep -c \"$p\" \"$LOG\" 2>/dev/null || echo 0)"
+            done
+            echo "- distinct source files referenced: $(grep -oE '[A-Za-z0-9_/.-]+\.(cpp|h|cs|py|json|ini|md)' \"$LOG\" 2>/dev/null | sort -u | wc -l)"
+            echo "- repeated identical lines: $(sort \"$LOG\" 2>/dev/null | uniq -d | wc -l)"
+          } | tee -a "$GITHUB_STEP_SUMMARY"
       - name: record the session tail in the summary
         if: always()
         env:
@@ -161,7 +174,7 @@ jobs:
             echo ""
             echo "commits above the base:"
             echo '```'
-            cd /home/runner/work/next-legend-ci/next-legend-ci/proj 2>/dev/null && git log --oneline -20 || true
+            cd /home/runner/work/next-legend-ci/next-legend-ci/proj 2>/dev/null && { git fetch --quiet origin "${{ inputs.base }}" 2>/dev/null || true; echo "count: $(git rev-list --count "origin/${{ inputs.base }}..HEAD" 2>/dev/null || echo 0)"; git log --oneline "origin/${{ inputs.base }}..HEAD" 2>/dev/null | head -40 || true; }
             echo '```'
           } >> "$GITHUB_STEP_SUMMARY"
 
