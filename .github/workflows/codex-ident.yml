@@ -1,0 +1,47 @@
+name: codex-ident
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CODEX_HOME: /home/runner/.codex
+
+jobs:
+  ident:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: write the auth file
+        env:
+          CODEX_AUTH_JSON: ${{ secrets.CODEX_AUTH_JSON }}
+        run: |
+          set -euo pipefail
+          mkdir -p "$CODEX_HOME"
+          printf '%s' "$CODEX_AUTH_JSON" > "$CODEX_HOME/auth.json"
+          echo "auth file bytes: $(wc -c < "$CODEX_HOME/auth.json")"
+
+      - name: print the identity into the summary
+        run: |
+          set -uo pipefail
+          python3 - <<'PY' >> "$GITHUB_STEP_SUMMARY"
+          import json, base64
+          p = '/home/runner/.codex/auth.json'
+          d = json.load(open(p))
+          tok = (d.get('tokens') or {}).get('id_token') or d.get('id_token') or ''
+          q = tok.split('.')[1] if tok.count('.') >= 1 else ''
+          c = json.loads(base64.urlsafe_b64decode(q + '=' * (-len(q) % 4))) if q else {}
+          a = c.get('https://api.openai.com/auth') or {}
+          print('## CI identity')
+          print('')
+          print('| field | value |')
+          print('| --- | --- |')
+          print(f"| email | {c.get('email')} |")
+          print(f"| plan | {a.get('chatgpt_plan_type')} |")
+          print(f"| account_id | {a.get('chatgpt_account_id')} |")
+          print(f"| auth_mode | {d.get('auth_mode')} |")
+          print(f"| last_refresh | {d.get('last_refresh')} |")
+          PY
+          cat "$GITHUB_STEP_SUMMARY"
