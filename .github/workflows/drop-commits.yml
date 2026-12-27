@@ -35,6 +35,8 @@ jobs:
           fetch-depth: 0
 
       - name: drop the named commits
+        env:
+          DROP: ${{ inputs.drop }}
         run: |
           set -euo pipefail
           cd proj
@@ -44,11 +46,12 @@ jobs:
           BASE=$(git merge-base HEAD "origin/${{ inputs.onto }}")
           echo "merge-base: $(git rev-parse --short $BASE)  onto: $(git rev-parse --short origin/${{ inputs.onto }})"
           git log --oneline "$BASE"..HEAD
-          sedexpr=""
-          for sha in ${{ inputs.drop }}; do
-            sedexpr="$sedexpr -e /^pick $sha /d"
-          done
-          GIT_SEQUENCE_EDITOR="sed -i $sedexpr" git rebase -i "$BASE"
+          printf '#!/bin/sh\nsed -i' > /tmp/seq.sh
+          for sha in $DROP; do printf " -e '/^pick %s /d'" "$sha" >> /tmp/seq.sh; done
+          printf ' "$1"\n' >> /tmp/seq.sh
+          chmod +x /tmp/seq.sh
+          cat /tmp/seq.sh
+          GIT_SEQUENCE_EDITOR=/tmp/seq.sh git rebase -i "$BASE"
           echo "== after"
           git log --oneline -12
           git push --force-with-lease origin "HEAD:${{ inputs.branch }}"
