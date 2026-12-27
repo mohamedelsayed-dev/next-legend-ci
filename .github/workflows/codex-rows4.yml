@@ -115,12 +115,37 @@ jobs:
         run: |
           set -uo pipefail
           cd "$WORK"
-          printf '%s\n' "You have full control of this repository and its workflows. Finish these named rows in COMPLETENESS-AUDIT.md: $ROWS ." "Use the astra skills pack that is installed in this environment. Shape each row's instruction with astra-task-brief, choose effort with astra-pick-effort, run astra-verify-done before you mark a row satisfied and commit it, and use astra-tune-instructions when one of these rules is not being followed." "Hard rules, which hold even if AGENTS.md is not read: no narration and no progress commentary; never re-read a file or repeat a command you already used in this session; the row's named file and line are a pointer to where the row's evidence sits, not the boundary of the fix - follow it into the file and the subsystem the fix actually lives in, make the change wherever it has to be made, change that row's audit line to satisfied with the evidence, commit with the row id in the message, then take the next row; read ranged, never whole-file - read the named range plus the enclosing function with an explicit offset and limit, so a file of a thousand lines is never read in one call; never read the same file twice in a session - if more of it is needed, read the next range, not the file again; if a row's fix sits outside the range, read the enclosing function, decide, edit and commit rather than surveying the file; do not run a build or test per row unless the row's own definition requires it; skipping a row is not an option unless it is genuinely blocked on an artifact, and then say in one line which artifact." "Work until none of the named rows is short of satisfied. Use whatever shape you choose - parallel sessions or branches, merging them yourself into build/completeness-audit. Never main." > /home/runner/brief.txt
+          printf '%s\n' "You have full control of this repository and its workflows. Finish these named rows in COMPLETENESS-AUDIT.md: $ROWS ." "Use the astra skills pack that is installed in this environment. Shape each row's instruction with astra-task-brief, choose effort with astra-pick-effort, run astra-verify-done before you mark a row satisfied and commit it, and use astra-tune-instructions when one of these rules is not being followed." "Hard rules, which hold even if AGENTS.md is not read: no narration and no progress commentary; never re-read a file or repeat a command you already used in this session; the row's named file and line are a pointer to where the row's evidence sits, not the boundary of the fix - follow it into the file and the subsystem the fix actually lives in, make the change wherever it has to be made, change that row's audit line to satisfied with the evidence, commit with the row id in the message, then take the next row; read ranged, never whole-file - read the named range plus the enclosing function with an explicit offset and limit, so a file of a thousand lines is never read in one call; never read the same file twice in a session - if more of it is needed, read the next range, not the file again; if a row's fix sits outside the range, read the enclosing function, decide, edit and commit rather than surveying the file; do not run a build or test per row unless the row's own definition requires it; skipping a row is not an option unless it is genuinely blocked on an artifact, and then say in one line which artifact. A code row counts as satisfied only when the change is committed and the proof the row's own text asks for exists; recording evidence while leaving the row partly satisfied is not closing it - if the proof is an artifact you cannot produce in this session, say which row and why in one line instead." "Work until none of the named rows is short of satisfied. Use whatever shape you choose - parallel sessions or branches, merging them yourself into build/completeness-audit. Never main." > /home/runner/brief.txt
           echo "GH_TOKEN is set for pushing to next-legend; GH_TOKEN_CI (GITHUB_TOKEN, actions write) works on $CI_REPO for gh workflow run."
           timeout "$(( MAX_MINUTES * 60 ))" codex exec --dangerously-bypass-approvals-and-sandbox --skip-git-repo-check --model gpt-6.3-astra --effort low --verbosity low --no-subagents --no-read-memories --web-search disabled - < /home/runner/brief.txt 2>&1 | awk 'NR<=2000 {print; fflush()}' | tee "$OUT/codex-session.log" || echo "::warning::the codex session ended with a non-zero status"
           git log --oneline -40
 
 
+      - name: regenerate coverage line and verify
+        if: always()
+        run: |
+          cd "$WORK"
+          python3 - <<'PYEOF'
+          import re,sys
+          p="COMPLETENESS-AUDIT.md"
+          s=open(p,encoding="utf-8").read()
+          rows=re.findall(r"^\|\s*(\d{3})\s*\|[^|]*\|\s*([a-z ]+?)\s*\|", s, re.M)
+          if not rows:
+              print("no rows parsed"); sys.exit(1)
+          tot=len(rows); c={}
+          for _,st in rows: c[st.strip()]=c.get(st.strip(),0)+1
+          sat=c.get("satisfied",0); part=c.get("partly satisfied",0); miss=c.get("missing",0)
+          line="**%d requirements** \u00b7 %d satisfied \u00b7 %d partly satisfied \u00b7 %d missing." % (tot,sat,part,miss)
+          s2=re.sub(r"^\*\*\d+ requirements\*\*.*$", line, s, count=1, flags=re.M)
+          if s2!=s: open(p,"w",encoding="utf-8").write(s2)
+          chk=re.search(r"^\*\*(\d+) requirements\*\* \u00b7 (\d+) satisfied \u00b7 (\d+) partly satisfied \u00b7 (\d+) missing\.", s2, re.M)
+          ok = bool(chk) and int(chk.group(1))==tot and int(chk.group(2))==sat and int(chk.group(3))==part and int(chk.group(4))==miss
+          print("table:", tot, sat, part, miss, "header:", chk.groups() if chk else None)
+          print("header and table agree:", ok)
+          if not ok: sys.exit(1)
+          PYEOF
+          git add COMPLETENESS-AUDIT.md
+          git -c user.name=codex-agent -c user.email=codex-agent@users.noreply.github.com commit -m "Regenerate the coverage line from the row table" || echo "coverage line already current"
       - name: record the session tail in the summary
         if: always()
         env:
