@@ -29,13 +29,31 @@ jobs:
         with:
           token: ${{ secrets.REPO_TOKEN }}
 
-      - name: download the staged build
-        uses: actions/download-artifact@v4
-        with:
-          name: ue-tests-logs
-          run-id: ${{ inputs.run_id }}
-          github-token: ${{ secrets.REPO_TOKEN }}
-          path: out
+      - name: download the staged build from Kaggle
+        env:
+          KAGGLE_KEY: ${{ secrets.KAGGLE_KEY }}
+        run: |
+          set -euo pipefail
+          mkdir -p out
+          python3 - <<'PY'
+          import os, urllib.request
+          key = os.environ["KAGGLE_KEY"]
+          url = "https://www.kaggle.com/api/v1/datasets/download/mohamedelsayed1200/next-legend-staged"
+          req = urllib.request.Request(url, headers={"Authorization": "Bearer " + key})
+          with urllib.request.urlopen(req, timeout=1800) as r, open("/tmp/ds.zip", "wb") as f:
+              total = 0
+              while True:
+                  chunk = r.read(1 << 20)
+                  if not chunk:
+                      break
+                  f.write(chunk)
+                  total += len(chunk)
+          print("downloaded bytes:", total, flush=True)
+          PY
+          ls -l /tmp/ds.zip
+          unzip -q -o /tmp/ds.zip -d out
+          du -sh out
+          ls out | head -10
 
       - name: lavapipe and the client
         env:
@@ -43,13 +61,19 @@ jobs:
         run: |
           set -uo pipefail
           exec > >(tee /tmp/render.out) 2>&1
-          echo "== artifact"
-          STAGE=$(find out -maxdepth 5 -type d -name stage | head -1)
-          echo "stage: $STAGE"
-          du -sh "$STAGE" 2>/dev/null || true
-          EXE=$(find "$STAGE" -type f -perm -u+x -path '*/Binaries/Linux/*' ! -name '*.so' | head -1)
+          echo "== tree"
+          EXE=$(find out -type f -perm -u+x -path '*/Binaries/Linux/*' ! -name '*.so' | head -1)
           echo "exe: $EXE"
-          if [ -z "$EXE" ]; then echo "no client executable"; find "$STAGE" -maxdepth 4 -type d | head -30; exit 1; fi
+          if [ -z "$EXE" ]; then
+            echo "no client executable"
+            find out -maxdepth 4 -type d | head -30
+            find out -maxdepth 4 -type f | head -20
+            exit 1
+          fi
+          TREE=${EXE%/Binaries/Linux/*}
+          STAGE=$(dirname "$TREE")
+          echo "stage: $STAGE"
+          du -sh "$STAGE"
 
           echo "== packages"
           sudo apt-get update -qq
