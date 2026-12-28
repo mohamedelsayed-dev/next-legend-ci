@@ -336,8 +336,17 @@ jobs:
           set -e
           echo "build exit: $rc" | tee -a "$OUT/build.log"
           echo "- build: exit $rc" >> "$GITHUB_STEP_SUMMARY"
+          # compiler diagnostics only: the first error lines with the runner path
+          # trimmed off, so a failing gate says where it broke without quoting source
           if [ "$rc" -ne 0 ]; then
-            echo "::error::project build failed (exit $rc); see the build log artifact"
+            {
+              echo "#### build errors"
+              grep -m 5 -E 'error:' "$OUT/build.log" 2>/dev/null \
+                | sed -E 's#^.*/(proj/)?(Source|Plugins)/#\2/#; s#^.*/(proj/)?##' \
+                | cut -c1-400 || true
+            } | tee "$OUT/build-errors.txt" >> "$GITHUB_STEP_SUMMARY"
+            first=$(grep -m 1 -E 'error:' "$OUT/build-errors.txt" 2>/dev/null | cut -c1-300 || true)
+            echo "::error::project build failed (exit $rc): ${first:-no error line found in build.log}"
             exit "$rc"
           fi
 
@@ -442,3 +451,4 @@ jobs:
             /home/runner/out
             !/home/runner/out/build.log
           if-no-files-found: warn
+
