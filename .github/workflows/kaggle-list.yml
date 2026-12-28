@@ -39,6 +39,14 @@ jobs:
             find out -iname 'BP_NLController*' | head -10
             echo "**sky:**"
             find out -path '*NextLegend/Lighting*' -name 'Sky1_*' | head -10
+            PAK=$(find out -name 'ue59-Linux.pak' | head -1)
+            echo "**pak: $PAK**"
+            echo "**pak controller matches:**"
+            strings -el "$PAK" 2>/dev/null | grep -i -m8 'BP_NLController' | head -8
+            strings "$PAK" 2>/dev/null | grep -i -m8 'BP_NLController' | head -8
+            echo "**pak lighting matches:**"
+            strings -el "$PAK" 2>/dev/null | grep -i -m8 'NextLegend/Lighting' | head -8
+            strings "$PAK" 2>/dev/null | grep -i -m8 'NextLegend/Lighting' | head -8
             echo "**counts:**"
             echo "uasset total: $(find out -name '*.uasset' | wc -l)"
             echo "sky bins: $(find out -path '*Lighting*' -name 'Sky1_*.bin' | wc -l)"
