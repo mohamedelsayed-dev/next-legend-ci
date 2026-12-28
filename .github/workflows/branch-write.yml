@@ -1,0 +1,49 @@
+name: branch-write
+
+# Applies a python edit to a named branch and pushes it back.
+# Used when a fix has to land on a working branch, not on main.
+
+on:
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: "Branch to edit"
+        required: true
+      py_b64:
+        description: "Python edit, base64 (runs at the repo root)"
+        required: true
+      message:
+        description: "Commit message"
+        required: true
+
+permissions:
+  contents: write
+
+jobs:
+  write:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: checkout
+        uses: actions/checkout@v4
+        with:
+          token: ${{ secrets.REPO_TOKEN }}
+          fetch-depth: 0
+
+      - name: edit and push
+        env:
+          REF: ${{ inputs.ref }}
+          PYB64: ${{ inputs.py_b64 }}
+          M: ${{ inputs.message }}
+        run: |
+          set -euo pipefail
+          git config user.name "codex-agent"
+          git config user.email "codex-agent@users.noreply.github.com"
+          git checkout -B "$REF" "origin/$REF"
+          printf '%s' "$PYB64" | base64 -d > /tmp/edit.py
+          python3 /tmp/edit.py
+          git status --porcelain
+          git add -A
+          git commit -m "$M"
+          git push origin "HEAD:$REF"
+          git log -1 --stat --oneline
