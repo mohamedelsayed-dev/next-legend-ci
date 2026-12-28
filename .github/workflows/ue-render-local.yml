@@ -36,39 +36,49 @@ jobs:
           set -euo pipefail
           mkdir -p out
           python3 - <<'PY'
-          import os, sys, urllib.request, urllib.error
+          import os, urllib.request, urllib.error
           key = os.environ["KAGGLE_KEY"]
           summ = os.environ["GITHUB_STEP_SUMMARY"]
           def say(s):
               print(s, flush=True)
               open(summ, "a").write("**" + str(s) + "**\n")
-          for url in ("https://www.kaggle.com/api/v1/datasets/download/mohamedelsayed1200/next-legend-staged",
-                      "https://www.kaggle.com/api/v1/datasets/download/mohamedelsayed1200/next-legend-staged?datasetVersionNumber=1"):
-              req = urllib.request.Request(url, headers={"Authorization": "Bearer " + key})
+          url = "https://www.kaggle.com/api/v1/datasets/download/mohamedelsayed1200/next-legend-staged"
+          have = 0
+          expect = None
+          for attempt in range(6):
+              hdrs = {"Authorization": "Bearer " + key}
+              if have:
+                  hdrs["Range"] = "bytes=%d-" % have
+              req = urllib.request.Request(url, headers=hdrs)
               try:
                   with urllib.request.urlopen(req, timeout=1800) as r:
-                      say("download status: %s type %s" % (r.status, r.headers.get("Content-Type")))
-                      total = 0
-                      with open("/tmp/ds.zip", "wb") as f:
+                      cr = r.headers.get("Content-Range")
+                      if expect is None:
+                          expect = int(r.headers.get("Content-Length") or 0) or None
+                          say("status %s length %s range %s" % (r.status, r.headers.get("Content-Length"), cr))
+                      with open("/tmp/ds.zip", "ab" if have else "wb") as f:
                           while True:
                               chunk = r.read(1 << 20)
                               if not chunk:
                                   break
                               f.write(chunk)
-                              total += len(chunk)
-                  say("downloaded bytes: %d" % total)
-                  if total > 1000000:
-                      break
+                              have += len(chunk)
               except urllib.error.HTTPError as e:
-                  body = e.read().decode("utf-8", "replace")[:300]
-                  say("download HTTPError %s: %s" % (e.code, body))
+                  say("attempt %d HTTPError %s: %s" % (attempt, e.code, e.read().decode("utf-8", "replace")[:200]))
               except Exception as e:
-                  say("download failed: %s" % str(e)[:300])
+                  say("attempt %d failed: %s" % (attempt, str(e)[:200]))
+              say("bytes so far: %d of %s" % (have, expect))
+              if expect and have >= expect:
+                  break
+              if not expect:
+                  break
+          say("final bytes: %d" % have)
           PY
           ls -l /tmp/ds.zip
-          unzip -q -o /tmp/ds.zip -d out
+          unzip -q -o /tmp/ds.zip -d out 2>&1 | tail -5 || echo "unzip reported errors"
           du -sh out
           ls out | head -10
+          echo "**tree:** $(du -sh out | cut -f1), top: $(ls out | tr '\n' ' ')" >> "$GITHUB_STEP_SUMMARY"
 
       - name: lavapipe and the client
         env:
@@ -76,6 +86,7 @@ jobs:
         run: |
           set -uo pipefail
           exec > >(tee /tmp/render.out) 2>&1
+          trap 'cat /tmp/render.out >> "$GITHUB_STEP_SUMMARY"' EXIT
           echo "== tree"
           EXE=$(find out -type f -perm -u+x -path '*/Binaries/Linux/*' ! -name '*.so' | head -1)
           echo "exe: $EXE"
