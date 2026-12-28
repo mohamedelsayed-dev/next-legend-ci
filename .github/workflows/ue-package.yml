@@ -382,6 +382,29 @@ jobs:
           du -sh "$OUT/stage" >> "$GITHUB_STEP_SUMMARY" 2>/dev/null || true
           if [ "$rc" -ne 0 ]; then echo "::error::BuildCookRun failed (exit $rc); see the summary and staged report"; exit "$rc"; fi
 
+      - name: list the pak
+        run: |
+          set -uo pipefail
+          PAK=$(find "$OUT/stage" -name 'ue59-Linux.pak' | head -1)
+          echo "pak: $PAK"
+          PAK_BIN=$(find /home/runner/ue/Engine/Binaries/Linux -maxdepth 1 -name 'UnrealPak' | head -1)
+          echo "unrealpak: $PAK_BIN"
+          if [ -n "$PAK" ] && [ -n "$PAK_BIN" ]; then
+            "$PAK_BIN" "$PAK" -List 2>/dev/null > /tmp/paklist.txt || true
+            echo "listing lines: $(wc -l < /tmp/paklist.txt)"
+            {
+              echo "#### pak listing"
+              echo "controller:"
+              grep -i 'BP_NLController' /tmp/paklist.txt | head -5
+              echo "lighting:"
+              grep -i 'NextLegend/Lighting' /tmp/paklist.txt | head -5
+              echo "uasset count: $(grep -c -i '\.uasset' /tmp/paklist.txt || true)"
+            } >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo "#### pak listing" >> "$GITHUB_STEP_SUMMARY"
+            echo "pak or UnrealPak not found" >> "$GITHUB_STEP_SUMMARY"
+          fi
+
       - name: publish the staged build to Kaggle
         if: ${{ inputs.kaggle_id != '' }}
         env:
