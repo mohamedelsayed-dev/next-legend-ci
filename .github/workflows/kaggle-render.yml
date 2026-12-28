@@ -84,12 +84,42 @@ jobs:
               return r
 
           print("input:", os.listdir("/kaggle/input"), flush=True)
-          tars = glob.glob("/kaggle/input/**/*.tar", recursive=True) + glob.glob("/kaggle/input/**/*.tar.gz", recursive=True)
-          print("tars:", tars, flush=True)
+          for dirpath, dirnames, filenames in os.walk("/kaggle/input"):
+              rel = os.path.relpath(dirpath, "/kaggle/input")
+              if rel.count(os.sep) > 3:
+                  dirnames[:] = []
+                  continue
+              print("DIR", rel, flush=True)
+              for f in sorted(filenames)[:15]:
+                  p = os.path.join(dirpath, f)
+                  try:
+                      print("   ", f, os.path.getsize(p), flush=True)
+                  except Exception:
+                      print("   ", f, "?", flush=True)
+          blobs = []
+          for dirpath, _, filenames in os.walk("/kaggle/input"):
+              for f in filenames:
+                  p = os.path.join(dirpath, f)
+                  try:
+                      sz = os.path.getsize(p)
+                  except Exception:
+                      continue
+                  if sz > 20000000 or f.endswith((".tar", ".tar.gz", ".zip")):
+                      blobs.append((sz, p))
+          blobs.sort(reverse=True)
+          print("blobs:", blobs[:5], flush=True)
+          if not blobs:
+              print("NO DATASET FILES MOUNTED", flush=True)
+              raise SystemExit(1)
           stage = "/kaggle/working/stage"
           os.makedirs(stage, exist_ok=True)
-          for t in tars:
-              sh(("tar -xzf '%s' -C %s" if t.endswith(".gz") else "tar -xf '%s' -C %s") % (t, stage))
+          for sz, t in blobs[:1]:
+              if t.endswith(".zip"):
+                  sh("cd %s && unzip -q -o '%s'" % (stage, t))
+              elif t.endswith(".gz"):
+                  sh("tar -xzf '%s' -C %s" % (t, stage))
+              else:
+                  sh("tar -xf '%s' -C %s" % (t, stage))
           sh("du -sh %s" % stage)
 
           exes = [p for p in glob.glob(stage + "/**/*", recursive=True)
@@ -101,7 +131,7 @@ jobs:
           sh("apt-get update -qq 2>&1 | tail -2")
           sh("DEBIAN_FRONTEND=noninteractive apt-get install -y -qq xvfb x11-utils imagemagick "
              "libx11-6 libxcursor1 libxrandr2 libxi6 libxinerama1 libgl1 libvulkan1 libnss3 "
-             "libasound2t64 libfontconfig1 libxkbcommon0 libgbm1 libatomic1 2>&1 | tail -6")
+             "libasound2t64 libfontconfig1 libxkbcommon0 libgbm1 libatomic1 vulkan-tools 2>&1 | tail -6")
           print(sh("nvidia-smi --query-gpu=name,memory.total --format=csv,noheader").stdout, flush=True)
           print(sh("vulkaninfo --summary 2>&1 | head -25").stdout, flush=True)
 
@@ -162,6 +192,13 @@ jobs:
           if st2 != 200 or (isinstance(b2, dict) and b2.get("hasError")):
               open(os.environ["GITHUB_STEP_SUMMARY"], "a").write("\n".join("**" + s + "**" for s in summ) + "\n")
               raise SystemExit(1)
+
+          ref = (b2 or {}).get("ref") or ""
+          if ref.startswith("/code/"):
+              parts = ref.strip("/").split("/")
+              if len(parts) >= 3:
+                  owner, slug = parts[1], parts[2]
+          note("kernel slug as created: %s/%s" % (owner, slug))
 
           q = "/kernels/status?userName=%s&kernelSlug=%s" % (owner, slug)
           status = "queued"
