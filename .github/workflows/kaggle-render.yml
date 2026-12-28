@@ -91,7 +91,7 @@ jobs:
               open(os.environ["GITHUB_STEP_SUMMARY"], "a").write("\n".join("**" + s + "**" for s in summ) + "\n")
               raise SystemExit(0)
 
-          kowner, kslug = kernel.split("/")
+          kowner, first_slug = kernel.split("/")
           src = r'''
           import glob, os, subprocess, time, shutil
 
@@ -175,19 +175,25 @@ jobs:
           print("output:", os.listdir("/kaggle/working"), flush=True)
           '''
 
-          payload = {"slug": kslug, "newTitle": "Next Legend render proof", "text": src,
-                     "language": "python", "kernelType": "script", "isPrivate": True,
-                     "enableGpu": True, "enableTpu": False, "enableInternet": True,
-                     "categoryIds": [], "datasetDataSources": [dataset],
-                     "competitionDataSources": [], "kernelDataSources": [], "modelDataSources": []}
-          st3, body3 = call("/kernels/push", payload, "POST")
-          note("kernel push: %s %s" % (st3, str(body3)[:600]))
-          if st3 != 200:
+          kslug = None
+          for cand in [first_slug, "nl-t4-render", "nextlegend-render-proof", "kaggle-nl-render", "nl-render-proof"]:
+              payload = {"slug": cand, "newTitle": "Next Legend render proof", "text": src,
+                         "language": "python", "kernelType": "script", "isPrivate": True,
+                         "enableGpu": True, "enableTpu": False, "enableInternet": True,
+                         "categoryIds": [], "datasetDataSources": [dataset],
+                         "competitionDataSources": [], "kernelDataSources": [], "modelDataSources": []}
+              st3, body3 = call("/kernels/push", payload, "POST")
+              bad = (st3 != 200) or (isinstance(body3, dict) and body3.get("hasError"))
+              note("kernel push %s: %s %s" % (cand, st3, str(body3)[:300]))
+              if not bad:
+                  kslug = cand
+                  break
+          if not kslug:
               open(os.environ["GITHUB_STEP_SUMMARY"], "a").write("\n".join("**" + s + "**" for s in summ) + "\n")
-              raise SystemExit(0)
+              raise SystemExit(1)
 
           status = "queued"
-          deadline = time.time() + 3300
+          deadline = time.time() + 1800
           while time.time() < deadline:
               time.sleep(30)
               st4, body4 = call("/kernels/status/%s/%s" % (kowner, kslug))
