@@ -32,6 +32,7 @@ env:
   ANDROID_SDK_ROOT: /home/runner/android-sdk
   NDKROOT: /home/runner/android-sdk/ndk/27.2.12479018
   NDK_ROOT: /home/runner/android-sdk/ndk/27.2.12479018
+  ANDROID_SKIP_TURNKEY: "1"
   WORK: ${{ github.workspace }}/proj
   OUT: /home/runner/out
 
