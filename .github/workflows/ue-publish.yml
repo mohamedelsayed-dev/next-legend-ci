@@ -42,7 +42,7 @@ jobs:
           echo "artifact top level:"; ls -la out | head -20
           STAGE=$(find out -maxdepth 5 -type d -name stage | head -1)
           if [ -z "$STAGE" ]; then echo "::error::no stage directory in the artifact"; find out -maxdepth 3 -type d | head -30; exit 1; fi
-          echo "stage=$STAGE" | tee -a "$GITHUB_ENV"
+          echo "STAGE=$STAGE" | tee -a "$GITHUB_ENV"
           du -sh "$STAGE"
           du -sb "$STAGE"
           ls -la "$STAGE" | head -20
@@ -57,6 +57,9 @@ jobs:
         run: |
           set -uo pipefail
           if [ -z "${KAGGLE_KEY:-}" ]; then echo "::error::KAGGLE_KEY secret is not set"; exit 1; fi
+          STAGE="${STAGE:-$(find out -maxdepth 5 -type d -name stage | head -1)}"
+          if [ -z "$STAGE" ]; then echo "::error::no stage directory found for publishing"; exit 1; fi
+          echo "publishing from $STAGE"; du -sh "$STAGE"
           KAGGLE_DIR=/home/runner/publish
           rm -rf "$KAGGLE_DIR"; mkdir -p "$KAGGLE_DIR"
           tar -C "$STAGE" -cf "$KAGGLE_DIR/ue59-linux-staged.tar" .
