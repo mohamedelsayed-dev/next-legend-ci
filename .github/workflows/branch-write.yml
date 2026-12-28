@@ -1,13 +1,13 @@
 name: branch-write
 
-# Applies a python edit to a named branch and pushes it back.
+# Applies a python edit to a named branch of the game repository and pushes it back.
 # Used when a fix has to land on a working branch, not on main.
 
 on:
   workflow_dispatch:
     inputs:
       ref:
-        description: "Branch to edit"
+        description: "Branch of mohamedelsayed-dev/next-legend to edit"
         required: true
       py_b64:
         description: "Python edit, base64 (runs at the repo root)"
@@ -17,17 +17,19 @@ on:
         required: true
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
   write:
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
-      - name: checkout
+      - name: checkout the branch
         uses: actions/checkout@v4
         with:
-          token: ${{ secrets.REPO_TOKEN }}
+          repository: mohamedelsayed-dev/next-legend
+          token: ${{ secrets.CODEX_PUSH_TOKEN }}
+          ref: ${{ inputs.ref }}
           fetch-depth: 0
 
       - name: edit and push
@@ -39,11 +41,11 @@ jobs:
           set -euo pipefail
           git config user.name "codex-agent"
           git config user.email "codex-agent@users.noreply.github.com"
-          git checkout -B "$REF" "origin/$REF"
+          echo "on branch: $(git rev-parse --abbrev-ref HEAD) at $(git rev-parse --short HEAD)"
           printf '%s' "$PYB64" | base64 -d > /tmp/edit.py
           python3 /tmp/edit.py
           git status --porcelain
           git add -A
           git commit -m "$M"
-          git push origin "HEAD:$REF"
+          git push origin "HEAD:refs/heads/$REF"
           git log -1 --stat --oneline
