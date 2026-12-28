@@ -15,7 +15,11 @@ on:
       kernel:
         description: "owner/kernel-slug"
         required: false
-        default: "mohamedelsayed1200/nl-t4-render"
+        default: "mohamedelsayed1200/nl-t4-render-proof"
+      kernel_id:
+        description: "numeric kernel id when pushing a new version of an existing kernel, 0 for a new kernel"
+        required: false
+        default: "155651885"
 
 permissions:
   contents: write
@@ -35,6 +39,7 @@ jobs:
           KAGGLE_KEY: ${{ secrets.KAGGLE_KEY }}
           DATASET: ${{ inputs.dataset }}
           KERNEL: ${{ inputs.kernel }}
+          KERNEL_ID: ${{ inputs.kernel_id }}
         run: |
           python3 - <<'PY'
           import json, os, time, urllib.request, urllib.error, urllib.parse
@@ -187,6 +192,9 @@ jobs:
               "categoryIds": [],
               "dockerImage": "",
           }
+          kid = int(os.environ.get("KERNEL_ID") or "0")
+          if kid:
+              payload["id"] = kid
           st2, b2 = req("/kernels/push", payload, method="POST")
           note("push: %s %s" % (st2, str(b2)[:400]))
           if st2 != 200 or (isinstance(b2, dict) and b2.get("hasError")):
