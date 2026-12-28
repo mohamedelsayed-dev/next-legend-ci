@@ -361,24 +361,18 @@ jobs:
           } >> "$GITHUB_STEP_SUMMARY"
           echo "audit exit: $arc" >> "$OUT/audit-exit.txt"
 
-      - name: upload the APK
+      - name: record the APK and leave it on the runner
         if: always()
-        uses: actions/upload-artifact@v4
-        with:
-          name: next-legend-apk
-          path: /home/runner/next-legend.apk
-          if-no-files-found: warn
-          retention-days: 7
-
-      - name: upload logs
-        if: always()
-        uses: actions/upload-artifact@v4
-        with:
-          name: android-logs
-          path: |
-            /home/runner/out
-            !/home/runner/out/*.log
-          if-no-files-found: warn
+        run: |
+          set -uo pipefail
+          {
+            echo "#### what the run leaves behind"
+            echo '```'
+            ls -l /home/runner/next-legend.apk 2>/dev/null || echo "no APK on the runner"
+            sha256sum /home/runner/next-legend.apk 2>/dev/null || true
+            echo '```'
+            echo "No artifact is uploaded. This repository is public, so an artifact here is a download of the game for any signed-in GitHub user."
+          } >> "$GITHUB_STEP_SUMMARY"
 
       - name: report free disk after
         if: always()
