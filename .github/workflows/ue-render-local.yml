@@ -36,19 +36,34 @@ jobs:
           set -euo pipefail
           mkdir -p out
           python3 - <<'PY'
-          import os, urllib.request
+          import os, sys, urllib.request, urllib.error
           key = os.environ["KAGGLE_KEY"]
-          url = "https://www.kaggle.com/api/v1/datasets/download/mohamedelsayed1200/next-legend-staged"
-          req = urllib.request.Request(url, headers={"Authorization": "Bearer " + key})
-          with urllib.request.urlopen(req, timeout=1800) as r, open("/tmp/ds.zip", "wb") as f:
-              total = 0
-              while True:
-                  chunk = r.read(1 << 20)
-                  if not chunk:
+          summ = os.environ["GITHUB_STEP_SUMMARY"]
+          def say(s):
+              print(s, flush=True)
+              open(summ, "a").write("**" + str(s) + "**\n")
+          for url in ("https://www.kaggle.com/api/v1/datasets/download/mohamedelsayed1200/next-legend-staged",
+                      "https://www.kaggle.com/api/v1/datasets/download/mohamedelsayed1200/next-legend-staged?datasetVersionNumber=1"):
+              req = urllib.request.Request(url, headers={"Authorization": "Bearer " + key})
+              try:
+                  with urllib.request.urlopen(req, timeout=1800) as r:
+                      say("download status: %s type %s" % (r.status, r.headers.get("Content-Type")))
+                      total = 0
+                      with open("/tmp/ds.zip", "wb") as f:
+                          while True:
+                              chunk = r.read(1 << 20)
+                              if not chunk:
+                                  break
+                              f.write(chunk)
+                              total += len(chunk)
+                  say("downloaded bytes: %d" % total)
+                  if total > 1000000:
                       break
-                  f.write(chunk)
-                  total += len(chunk)
-          print("downloaded bytes:", total, flush=True)
+              except urllib.error.HTTPError as e:
+                  body = e.read().decode("utf-8", "replace")[:300]
+                  say("download HTTPError %s: %s" % (e.code, body))
+              except Exception as e:
+                  say("download failed: %s" % str(e)[:300])
           PY
           ls -l /tmp/ds.zip
           unzip -q -o /tmp/ds.zip -d out
