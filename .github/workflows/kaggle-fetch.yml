@@ -1,0 +1,103 @@
+name: kaggle-fetch
+
+# Reads an existing Kaggle kernel's status and output and pulls the frame back.
+# No push, no GPU spend: this only reads what a kernel already produced.
+
+on:
+  workflow_dispatch:
+    inputs:
+      kernel:
+        description: "owner/kernel-slug as Kaggle created it"
+        required: true
+        default: "mohamedelsayed1200/nl-t4-render-proof"
+
+permissions:
+  contents: write
+
+jobs:
+  fetch:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: checkout
+        uses: actions/checkout@v4
+        with:
+          token: ${{ secrets.REPO_TOKEN }}
+
+      - name: read status and output
+        env:
+          KAGGLE_KEY: ${{ secrets.KAGGLE_KEY }}
+          KERNEL: ${{ inputs.kernel }}
+        run: |
+          python3 - <<'PY'
+          import json, os, urllib.request, urllib.error
+
+          key = os.environ["KAGGLE_KEY"]
+          owner, slug = os.environ["KERNEL"].split("/")
+          base = "https://www.kaggle.com/api/v1"
+          summ = []
+
+          def note(s):
+              print(s, flush=True)
+              summ.append(str(s))
+
+          def req(path, raw=False):
+              r = urllib.request.Request(base + path, headers={"Authorization": "Bearer " + key})
+              try:
+                  with urllib.request.urlopen(r, timeout=300) as resp:
+                      b = resp.read()
+                      return resp.status, (b if raw else json.loads(b.decode("utf-8", "replace")))
+              except urllib.error.HTTPError as e:
+                  b = e.read().decode("utf-8", "replace")
+                  try:
+                      return e.code, json.loads(b)
+                  except Exception:
+                      return e.code, {"raw": b[:300]}
+
+          st, body = req("/kernels/status?userName=%s&kernelSlug=%s" % (owner, slug))
+          note("status: %s %s" % (st, json.dumps(body)[:300] if isinstance(body, dict) else str(body)[:300]))
+
+          st2, b2 = req("/kernels/output?userName=%s&kernelSlug=%s" % (owner, slug))
+          note("output: %s keys %s" % (st2, ",".join(sorted(b2.keys()))[:200] if isinstance(b2, dict) else str(b2)[:200]))
+          if isinstance(b2, dict):
+              log = b2.get("log")
+              if isinstance(log, str) and log:
+                  try:
+                      entries = json.loads(log)
+                      text = "".join(e.get("data", "") for e in entries if isinstance(e, dict))
+                      open("/home/runner/kernel.log", "w").write(text)
+                      note("log chars: %d" % len(text))
+                      note("=== kernel log tail ===")
+                      for line in text.splitlines()[-80:]:
+                          note(line)
+                  except Exception as e:
+                      note("log parse failed: %s" % e)
+              for f in (b2.get("files") or []):
+                  note("file: %s %s" % (f.get("name"), f.get("totalBytes")))
+
+          for name in ("frame.png", "shot0.png", "client.log"):
+              st3, blob = req("/kernels/output/%s/%s/%s" % (owner, slug, name), raw=True)
+              ok = st3 == 200 and isinstance(blob, bytes) and len(blob) > 100
+              note("get %s: %s %s" % (name, st3, len(blob) if isinstance(blob, bytes) else 0))
+              if ok:
+                  open("/home/runner/" + name, "wb").write(blob)
+
+          open(os.environ["GITHUB_STEP_SUMMARY"], "a").write("\n".join("**" + s + "**" for s in summ) + "\n")
+          PY
+
+      - name: keep the proof
+        run: |
+          set -uo pipefail
+          ls -l /home/runner/frame.png /home/runner/shot0.png /home/runner/client.log 2>/dev/null || true
+          if [ ! -f /home/runner/frame.png ] && [ ! -f /home/runner/shot0.png ] && [ ! -f /home/runner/client.log ]; then echo "nothing to keep"; exit 0; fi
+          git config user.name "codex-agent"
+          git config user.email "codex-agent@users.noreply.github.com"
+          git checkout -B proof/kaggle-render
+          mkdir -p docs/proof
+          [ -f /home/runner/frame.png ] && cp /home/runner/frame.png docs/proof/kaggle-render.png
+          [ -f /home/runner/shot0.png ] && cp /home/runner/shot0.png docs/proof/kaggle-shot0.png
+          [ -f /home/runner/client.log ] && tail -c 400000 /home/runner/client.log > docs/proof/kaggle-client.log
+          [ -f /home/runner/kernel.log ] && tail -c 400000 /home/runner/kernel.log > docs/proof/kaggle-render-log.txt
+          git add docs/proof
+          git commit -m "Kaggle kernel output: frame and logs" || echo "nothing changed"
+          git push -f origin proof/kaggle-render
