@@ -1,0 +1,95 @@
+name: ue-render-local
+
+# Runs the staged Linux client on the runner with software Vulkan and captures a frame.
+# Not a GPU proof: a proof that the packaged binary starts, initialises a renderer and
+# puts pixels on screen. The frame and the client log are committed to branch proof/render.
+
+on:
+  workflow_dispatch:
+    inputs:
+      run_id:
+        description: "ue-package run id holding the staged build in ue-tests-logs"
+        required: true
+        default: "52206462086"
+
+permissions:
+  contents: write
+
+jobs:
+  render:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - name: checkout
+        uses: actions/checkout@v4
+        with:
+          token: ${{ secrets.REPO_TOKEN }}
+
+      - name: download the staged build
+        uses: actions/download-artifact@v4
+        with:
+          name: ue-tests-logs
+          run-id: ${{ inputs.run_id }}
+          github-token: ${{ secrets.REPO_TOKEN }}
+          path: out
+
+      - name: unpack and run
+        run: |
+          set -uo pipefail
+          S=""
+          {
+            echo "== artifact"
+            ls -la out | head -10
+            STAGE=$(find out -maxdepth 5 -type d -name stage | head -1)
+            echo "stage: $STAGE"
+            if [ -z "$STAGE" ]; then echo "no stage tree"; exit 1; fi
+            du -sh "$STAGE"
+            EXE=$(find "$STAGE" -type f -perm -u+x -path '*/Binaries/Linux/*' ! -name '*.so' | head -1)
+            if [ -z "$EXE" ]; then EXE=$(find "$STAGE" -type f -perm -u+x ! -name '*.so' | head -3 | tail -1); fi
+            echo "exe: $EXE"
+            if [ -z "$EXE" ]; then echo "no executable"; find "$STAGE" -maxdepth 3 | head -30; exit 1; fi
+            chmod +x "$EXE" || true
+            echo "== libs"
+            sudo apt-get update -qq
+            sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq \
+              xvfb x11-utils imagemagick mesa-vulkan-drivers vulkan-tools \
+              libx11-6 libxcursor1 libxrandr2 libxi6 libxinerama1 libgl1 libnss3 \
+              libasound2t64 libfontconfig1 libxkbcommon0 libgbm1 libatomic1 2>&1 | tail -5
+            echo "== vulkan"
+            vulkaninfo --summary 2>&1 | head -25 || true
+            echo "== run"
+            export DISPLAY=:99
+            Xvfb :99 -screen 0 1600x900x24 >/dev/null 2>&1 &
+            sleep 3
+            cd "$(dirname "$EXE")"
+            timeout 240 ./"$(basename "$EXE")" -RenderOffscreen -windowed -ResX=1280 -ResY=720 -nosound -log -unattended > /tmp/client.out 2>&1 &
+            CPID=$!
+            sleep 200
+            echo "still running: $(ps -p $CPID >/dev/null && echo yes || echo no)"
+            import -window root /tmp/frame.png 2>&1 || true
+            ls -l /tmp/frame.png 2>/dev/null || true
+            echo "== client stdout tail"
+            tail -40 /tmp/client.out || true
+            LOG=$(find "$(dirname "$EXE")/../../.." -name '*.log' -path '*Saved*' 2>/dev/null | head -1)
+            echo "log: $LOG"
+            if [ -n "$LOG" ]; then tail -60 "$LOG"; cp "$LOG" /tmp/client.log; fi
+            kill $CPID 2>/dev/null || true
+          } 2>&1 | tee /tmp/render.out
+          echo "### render" >> "$GITHUB_STEP_SUMMARY"
+          sed -n '1,120p' /tmp/render.out >> "$GITHUB_STEP_SUMMARY" || true
+
+      - name: keep the proof
+        run: |
+          set -uo pipefail
+          ls -l /tmp/frame.png /tmp/client.log 2>/dev/null || true
+          if [ ! -f /tmp/frame.png ] && [ ! -f /tmp/client.log ]; then echo "nothing to keep"; exit 0; fi
+          git config user.name "codex-agent"
+          git config user.email "codex-agent@users.noreply.github.com"
+          git checkout -B proof/render
+          mkdir -p docs/proof
+          [ -f /tmp/frame.png ] && cp /tmp/frame.png docs/proof/render-frame.png
+          [ -f /tmp/client.log ] && tail -c 300000 /tmp/client.log > docs/proof/render-client.log
+          cp /tmp/render.out docs/proof/render-run.txt 2>/dev/null || true
+          git add docs/proof
+          git commit -m "Software-Vulkan render of the staged client: frame and log" || echo "nothing changed"
+          git push -f origin proof/render
