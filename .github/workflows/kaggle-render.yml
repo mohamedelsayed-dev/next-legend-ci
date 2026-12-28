@@ -175,18 +175,45 @@ jobs:
           print("output:", os.listdir("/kaggle/working"), flush=True)
           '''
 
-          kslug = None
-          for cand in [first_slug, "nl-t4-render", "nextlegend-render-proof", "kaggle-nl-render", "nl-render-proof"]:
-              payload = {"slug": cand, "newTitle": "Next Legend render proof", "text": src,
+          import base64 as _b64
+          user = "mohamedelsayed1200"
+
+          def push(mode, slug, title):
+              payload = {"slug": slug, "newTitle": title, "text": src,
                          "language": "python", "kernelType": "script", "isPrivate": True,
                          "enableGpu": True, "enableTpu": False, "enableInternet": True,
                          "categoryIds": [], "datasetDataSources": [dataset],
                          "competitionDataSources": [], "kernelDataSources": [], "modelDataSources": []}
-              st3, body3 = call("/kernels/push", payload, "POST")
-              bad = (st3 != 200) or (isinstance(body3, dict) and body3.get("hasError"))
-              note("kernel push %s: %s %s" % (cand, st3, str(body3)[:300]))
-              if not bad:
-                  kslug = cand
+              if mode == "bearer":
+                  auth = "Bearer " + key
+              else:
+                  auth = "Basic " + _b64.b64encode((user + ":" + key).encode()).decode()
+              req = urllib.request.Request(base + "/kernels/push", data=json.dumps(payload).encode(),
+                                           headers={"Authorization": auth, "Content-Type": "application/json"},
+                                           method="POST")
+              try:
+                  with urllib.request.urlopen(req, timeout=600) as r:
+                      return r.status, json.loads(r.read().decode("utf-8", "replace"))
+              except urllib.error.HTTPError as e:
+                  return e.code, e.read().decode("utf-8", "replace")[:400]
+              except Exception as e:
+                  return 0, str(e)[:300]
+
+          pairs = [("next-legend-render-proof", "Next Legend render proof"),
+                   ("nl-t4-render", "NL T4 render"),
+                   ("ue59-render-proof", "Ue59 Render Proof"),
+                   (first_slug, "Next Legend render proof")]
+          kslug = None
+          for mode in ("bearer", "basic"):
+              for slug, title in pairs:
+                  st3, body3 = push(mode, slug, title)
+                  bad = (st3 != 200) or (isinstance(body3, dict) and body3.get("hasError"))
+                  err = body3.get("error") if isinstance(body3, dict) else str(body3)[:200]
+                  note("push %s %s as '%s': %s %s" % (mode, slug, title, st3, err))
+                  if not bad:
+                      kslug = slug
+                      break
+              if kslug:
                   break
           if not kslug:
               open(os.environ["GITHUB_STEP_SUMMARY"], "a").write("\n".join("**" + s + "**" for s in summ) + "\n")
