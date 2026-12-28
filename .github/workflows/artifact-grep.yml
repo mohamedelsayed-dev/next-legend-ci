@@ -1,0 +1,92 @@
+name: artifact-grep
+
+# Reads one file out of an artifact attached to an earlier run in this repository
+# and greps it, so a cook log or a staged listing can be read without pulling
+# three gigabytes through a browser.
+# Read-only: it never touches the project repository and never pushes anything.
+
+on:
+  workflow_dispatch:
+    inputs:
+      run_id:
+        description: "Actions run id in this repository to read artifacts from"
+        required: true
+      member:
+        description: "File name inside the artifact, matched at the end of any path in the zip, e.g. package.log"
+        required: true
+        default: "package.log"
+      patterns:
+        description: "grep -E patterns, one per line or comma separated"
+        required: true
+
+permissions:
+  contents: read
+
+jobs:
+  grep:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - name: free runner disk
+        run: |
+          set -uo pipefail
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc \
+            /usr/local/share/boost /opt/hostedtoolcache /usr/local/lib/node_modules \
+            /usr/local/share/chromium /usr/lib/mono /usr/local/graalvm 2>/dev/null || true
+          sudo apt-get clean || true
+          df -h /
+
+      - name: pull the artifact and grep the member
+        env:
+          TOKEN: ${{ secrets.REPO_TOKEN }}
+          RUN_ID: ${{ inputs.run_id }}
+          MEMBER: ${{ inputs.member }}
+          PATTERNS: ${{ inputs.patterns }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -uo pipefail
+          S="$GITHUB_STEP_SUMMARY"
+          echo "## artifact grep: run $RUN_ID, member $MEMBER" >> "$S"
+          code=$(curl -sS -o /tmp/arts.json -w '%{http_code}' \
+            -H "Authorization: Bearer $TOKEN" -H "Accept: application/vnd.github+json" \
+            "https://api.github.com/repos/$REPO/actions/runs/$RUN_ID/artifacts")
+          echo "artifacts api: HTTP $code"
+          if [ "$code" != "200" ]; then head -c 300 /tmp/arts.json >> "$S"; exit 1; fi
+          {
+            echo '```'
+            jq -r '.artifacts[] | "artifact \(.id) \(.name) \(.size_in_bytes) bytes expired=\(.expired)"' /tmp/arts.json
+            echo '```'
+          } >> "$S"
+          url=$(jq -r '.artifacts[0].archive_download_url // empty' /tmp/arts.json)
+          if [ -z "$url" ]; then echo "no artifact on that run" >> "$S"; exit 1; fi
+          echo "downloading $url"
+          zc=$(curl -sSL -o /tmp/a.zip -w '%{http_code}' -H "Authorization: Bearer $TOKEN" "$url")
+          echo "zip: HTTP $zc, $(stat -c %s /tmp/a.zip) bytes on disk"
+          {
+            echo '```'
+            unzip -l /tmp/a.zip | tail -2
+            echo '```'
+          } >> "$S"
+          m=$(unzip -Z1 /tmp/a.zip 2>/dev/null | grep -E "(^|/)${MEMBER}\$" | head -1)
+          if [ -z "$m" ]; then
+            echo "member $MEMBER not in the artifact; top entries:" >> "$S"
+            { echo '```'; unzip -Z1 /tmp/a.zip | head -40; echo '```'; } >> "$S"
+            exit 1
+          fi
+          echo "member: $m"
+          unzip -o -p /tmp/a.zip "$m" > /tmp/member.txt || true
+          lines=$(wc -l < /tmp/member.txt)
+          bytes=$(stat -c %s /tmp/member.txt)
+          echo "member is $lines lines, $bytes bytes"
+          echo "member \`$m\`: $lines lines, $bytes bytes" >> "$S"
+          printf '%s\n' "$PATTERNS" | tr ',' '\n' | sed 's/^[[:space:]]*//; s/[[:space:]]*$//' | grep -v '^$' > /tmp/patterns.txt
+          while IFS= read -r p; do
+            n=$(grep -c -E "$p" /tmp/member.txt || true)
+            {
+              echo ""
+              echo "### \`$p\`: $n matching lines"
+              echo '```'
+              grep -E "$p" /tmp/member.txt | head -12 || echo "(none)"
+              echo '```'
+            } >> "$S"
+          done < /tmp/patterns.txt
