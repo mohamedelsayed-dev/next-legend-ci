@@ -141,7 +141,7 @@ jobs:
           subprocess.Popen(["Xvfb", ":99", "-screen", "0", "1600x900x24"])
           time.sleep(3)
           run_env = dict(ENV, HOME="/home/ue", USER="ue", LOGNAME="ue")
-          args = [exe, "-RenderOffscreen", "-windowed", "-ResX=1280", "-ResY=720", "-nosound",
+          args = [exe, "-windowed", "-ResX=1280", "-ResY=720", "-nosound",
                   "-log", "-unattended", "-vulkan", "-ExecCmds=HighResShot 1280x720"]
           print("launching as ue:", " ".join(args), flush=True)
           p = subprocess.Popen(args, cwd=os.path.dirname(exe), env=run_env, user="ue", group="ue",
@@ -160,8 +160,8 @@ jobs:
           if logs:
               txt = open(logs[0], errors="replace").read()
               open("/kaggle/working/client.log", "w").write(txt)
-              print("=== client log tail ===", flush=True)
-              print(txt[-6000:], flush=True)
+              print("=== client log, whole file ===", flush=True)
+              print(txt[:40000], flush=True)
           try:
               p.kill()
           except Exception:
@@ -236,8 +236,7 @@ jobs:
                           note(line)
                   except Exception as e:
                       note("log parse failed: %s" % e)
-              for f in (b3.get("files") or []):
-                  note("file: %s %s" % (f.get("name"), f.get("totalBytes")))
+              note("files json: %s" % json.dumps(b3.get("files"))[:800])
 
           for name in ("frame.png", "shot0.png", "shot1.png", "client.log"):
               st4, blob = req("/kernels/output/%s/%s/%s" % (owner, slug, name), raw=True)
