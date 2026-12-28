@@ -1,0 +1,73 @@
+name: artifact-purge
+
+# Deletes build artifacts from this public repository. Artifacts here hold the
+# staged game build and the face pack, and this repository is public, so an
+# artifact is a download of the game for any signed-in GitHub user.
+# It lists every artifact first, then deletes only when told to.
+
+on:
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: "list (report only) or all (delete every artifact on this repository)"
+        required: true
+        default: "list"
+
+permissions:
+  contents: read
+
+jobs:
+  purge:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: list and optionally delete every artifact
+        env:
+          TOKEN: ${{ secrets.REPO_TOKEN }}
+          MODE: ${{ inputs.mode }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -uo pipefail
+          S="$GITHUB_STEP_SUMMARY"
+          echo "## artifacts on $REPO, mode $MODE" >> "$S"
+          echo "" >> "$S"
+          page=1
+          total=0
+          deleted=0
+          failed=0
+          bytes=0
+          while [ "$page" -le 20 ]; do
+            code=$(curl -sS -o /tmp/arts.json -w '%{http_code}' \
+              -H "Authorization: Bearer $TOKEN" -H "Accept: application/vnd.github+json" \
+              "https://api.github.com/repos/$REPO/actions/artifacts?per_page=100&page=$page")
+            if [ "$code" != "200" ]; then echo "artifacts api HTTP $code on page $page" >> "$S"; break; fi
+            n=$(jq '.artifacts | length' /tmp/arts.json)
+            if [ "$n" -eq 0 ]; then break; fi
+            jq -r '.artifacts[] | "\(.id) \(.name) \(.size_in_bytes) \(.expired)"' /tmp/arts.json > /tmp/page.txt
+            while read -r id name size expired; do
+              total=$((total+1))
+              bytes=$((bytes+size))
+              echo "- $id \`$name\` $size bytes expired=$expired" >> "$S"
+              if [ "$MODE" = "all" ]; then
+                d=$(curl -sS -o /tmp/del.json -w '%{http_code}' -X DELETE \
+                  -H "Authorization: Bearer $TOKEN" -H "Accept: application/vnd.github+json" \
+                  "https://api.github.com/repos/$REPO/actions/artifacts/$id")
+                if [ "$d" = "204" ]; then
+                  deleted=$((deleted+1))
+                else
+                  failed=$((failed+1))
+                  echo "  delete of $id returned HTTP $d: $(head -c 200 /tmp/del.json)" >> "$S"
+                fi
+              fi
+            done < /tmp/page.txt
+            page=$((page+1))
+          done
+          echo "" >> "$S"
+          echo "seen $total artifacts totalling $bytes bytes; deleted $deleted; failed $failed" >> "$S"
+          echo "" >> "$S"
+          echo "### after" >> "$S"
+          after=$(curl -sS -H "Authorization: Bearer $TOKEN" -H "Accept: application/vnd.github+json" \
+            "https://api.github.com/repos/$REPO/actions/artifacts?per_page=100")
+          echo '```' >> "$S"
+          echo "$after" | jq -r '"remaining artifacts: \(.total_count)", (.artifacts[] | "\(.id) \(.name) \(.size_in_bytes)")' >> "$S"
+          echo '```' >> "$S"
