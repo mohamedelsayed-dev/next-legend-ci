@@ -77,82 +77,74 @@ jobs:
           import glob, json, os, shutil, subprocess, time
 
           ENV = dict(os.environ, DISPLAY=":99")
+          NV = "/usr/local/nvidia/lib64"
 
           def sh(cmd, **kw):
               print("$ " + cmd, flush=True)
               r = subprocess.run(cmd, shell=True, capture_output=True, text=True, env=ENV, **kw)
-              print((r.stdout or "")[-3000:], flush=True)
-              print((r.stderr or "")[-1200:], flush=True)
+              print((r.stdout or "")[-2500:], flush=True)
+              print((r.stderr or "")[-1000:], flush=True)
               return r
 
           root = "/kaggle/input"
-          for dp, dn, fn in os.walk(root):
-              rel = os.path.relpath(dp, root)
-              if rel.count(os.sep) > 2:
-                  dn[:] = []
-                  continue
-              print("DIR", rel, "files:", len(fn), flush=True)
-
           bins = [p for p in glob.glob(root + "/**/Binaries/Linux/*", recursive=True)
                   if os.path.isfile(p) and not p.endswith(".so")]
-          print("binaries:", bins[:10], flush=True)
+          print("binaries:", bins[:5], flush=True)
           if not bins:
-              print("NO CLIENT BINARY IN THE DATASET", flush=True)
+              print("NO CLIENT BINARY", flush=True)
               raise SystemExit(1)
           exe_src = bins[0]
           tree = exe_src.split("/Binaries/Linux/")[0]
           stage_root = os.path.dirname(tree)
-          print("tree:", tree, flush=True)
-          print("stage root:", stage_root, flush=True)
-
           work = "/kaggle/working/stage"
           os.makedirs(work, exist_ok=True)
           sh("cp -a '%s'/. '%s'/" % (stage_root, work))
-          print("copied:", os.listdir(work)[:10], flush=True)
           exe = os.path.join(work, os.path.basename(tree), "Binaries", "Linux", os.path.basename(exe_src))
-          print("exe:", exe, os.path.exists(exe), flush=True)
           sh("chmod +x '%s'" % exe)
+          print("exe:", exe, os.path.exists(exe), flush=True)
 
           sh("apt-get update -qq 2>&1 | tail -2")
           sh("DEBIAN_FRONTEND=noninteractive apt-get install -y -qq xvfb x11-utils imagemagick "
              "libx11-6 libxcursor1 libxrandr2 libxi6 libxinerama1 libgl1 libvulkan1 libnss3 "
-             "libasound2t64 libfontconfig1 libxkbcommon0 libgbm1 libatomic1 vulkan-tools 2>&1 | tail -4")
-          print(sh("nvidia-smi --query-gpu=name,memory.total,driver_version --format=csv,noheader").stdout, flush=True)
-          print(sh("ls /usr/share/vulkan/icd.d 2>&1").stdout, flush=True)
-          print(sh("ls /usr/lib/x86_64-linux-gnu/libGLX_nvidia.so* /usr/lib/x86_64-linux-gnu/libnvidia-glcore.so* 2>&1 | head -5").stdout, flush=True)
-
-          print(sh("find /usr /opt /lib -name 'libGLX_nvidia.so*' -o -name 'libnvidia-glcore.so*' 2>/dev/null | head -10").stdout, flush=True)
-          print(sh("find /usr /opt -name '*nvidia_icd.json' 2>/dev/null | head -5").stdout, flush=True)
-          print(sh("apt-cache search libnvidia-gl 2>/dev/null | head -6").stdout, flush=True)
+             "libasound2t64 libfontconfig1 libxkbcommon0 libgbm1 libatomic1 vulkan-tools 2>&1 | tail -3")
+          print(sh("ls %s | head -20" % NV).stdout, flush=True)
 
           icd_dir = "/usr/share/vulkan/icd.d"
           os.makedirs(icd_dir, exist_ok=True)
-          libs = []
-          for pat in ("/usr/lib/x86_64-linux-gnu/libGLX_nvidia.so.*",
-                      "/usr/local/nvidia/lib64/libGLX_nvidia.so.*",
-                      "/usr/lib/x86_64-linux-gnu/libnvidia-glcore.so.*",
-                      "/usr/local/nvidia/lib64/libnvidia-glcore.so.*"):
-              libs += sorted(glob.glob(pat))
-          print("icd libs:", libs, flush=True)
-          if not libs:
-              sh("DEBIAN_FRONTEND=noninteractive apt-get install -y -qq libnvidia-gl-580 libnvidia-gl-580-server 2>&1 | tail -3")
-              for pat in ("/usr/lib/x86_64-linux-gnu/libGLX_nvidia.so.*",
-                          "/usr/local/nvidia/lib64/libGLX_nvidia.so.*"):
-                  libs += sorted(glob.glob(pat))
-              print("icd libs after apt:", libs, flush=True)
-          if libs:
+          glx = sorted(glob.glob(NV + "/libGLX_nvidia.so.*"))
+          print("glx:", glx, flush=True)
+          if glx:
               open(icd_dir + "/nvidia_icd.json", "w").write(json.dumps({
                   "file_format_version": "1.0.0",
-                  "ICD": {"library_path": libs[0], "api_version": "1.3.277"}}))
-              print("wrote icd ->", libs[0], flush=True)
-          print(sh("VK_ICD_FILENAMES=%s/nvidia_icd.json vulkaninfo --summary 2>&1 | head -25" % icd_dir).stdout, flush=True)
+                  "ICD": {"library_path": glx[0], "api_version": "1.3.277"}}))
+              print("wrote icd ->", glx[0], flush=True)
+
+          ENV["LD_LIBRARY_PATH"] = NV + ":" + ENV.get("LD_LIBRARY_PATH", "")
+          ENV["VK_ICD_FILENAMES"] = icd_dir + "/nvidia_icd.json"
+          vk = sh("vulkaninfo --summary 2>&1 | head -25").stdout or ""
+          print("vulkan with local icd:", flush=True)
+          print(vk[:1500], flush=True)
+          if "Tesla" not in vk:
+              print("== falling back to the apt package", flush=True)
+              pkgs = sh("apt-cache search --names-only '^libnvidia-gl-[0-9]+$' | awk '{print $1}' | sort -V | tail -1").stdout.strip()
+              print("pkg:", pkgs, flush=True)
+              if pkgs:
+                  sh("DEBIAN_FRONTEND=noninteractive apt-get install -y -qq %s 2>&1 | tail -3" % pkgs)
+                  ENV.pop("VK_ICD_FILENAMES", None)
+                  vk = sh("vulkaninfo --summary 2>&1 | head -25").stdout or ""
+                  print("vulkan with apt icd:", flush=True)
+                  print(vk[:1500], flush=True)
+
+          sh("useradd -m -s /bin/bash ue || true")
+          sh("chown -R ue:ue %s /kaggle/working" % work)
 
           subprocess.Popen(["Xvfb", ":99", "-screen", "0", "1600x900x24"])
           time.sleep(3)
+          run_env = dict(ENV, HOME="/home/ue", USER="ue", LOGNAME="ue")
           args = [exe, "-RenderOffscreen", "-windowed", "-ResX=1280", "-ResY=720", "-nosound",
                   "-log", "-unattended", "-vulkan", "-ExecCmds=HighResShot 1280x720"]
-          print("launching:", " ".join(args), flush=True)
-          p = subprocess.Popen(args, cwd=os.path.dirname(exe), env=ENV,
+          print("launching as ue:", " ".join(args), flush=True)
+          p = subprocess.Popen(args, cwd=os.path.dirname(exe), env=run_env, user="ue", group="ue",
                                stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
           started = time.time()
           while time.time() - started < 180 and p.poll() is None:
