@@ -88,7 +88,9 @@ jobs:
           exec > >(tee /tmp/render.out) 2>&1
           trap 'cat /tmp/render.out >> "$GITHUB_STEP_SUMMARY"' EXIT
           echo "== tree"
-          EXE=$(find out -type f -perm -u+x -path '*/Binaries/Linux/*' ! -name '*.so' | head -1)
+          find out -path '*/Binaries/Linux/*' -type f | head -10
+          EXE=$(find out -path '*/Binaries/Linux/*' -type f ! -name '*.so' | head -1)
+          [ -n "$EXE" ] && chmod +x "$EXE"
           echo "exe: $EXE"
           if [ -z "$EXE" ]; then
             echo "no client executable"
