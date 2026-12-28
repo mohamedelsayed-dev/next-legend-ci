@@ -1,0 +1,45 @@
+name: kaggle-list
+
+# Lists what is actually inside the published staged build: the controller Blueprint
+# and any baked sky. Writes the answer to the job summary.
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  list:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: download and inspect
+        env:
+          KAGGLE_KEY: ${{ secrets.KAGGLE_KEY }}
+        run: |
+          set -uo pipefail
+          python3 - <<'PY'
+          import os, urllib.request
+          key = os.environ["KAGGLE_KEY"]
+          url = "https://www.kaggle.com/api/v1/datasets/download/mohamedelsayed1200/next-legend-staged"
+          req = urllib.request.Request(url, headers={"Authorization": "Bearer " + key})
+          with urllib.request.urlopen(req, timeout=1800) as r, open("/tmp/ds.zip", "wb") as f:
+              while True:
+                  c = r.read(1 << 20)
+                  if not c:
+                      break
+                  f.write(c)
+          print("downloaded", os.path.getsize("/tmp/ds.zip"))
+          PY
+          unzip -q -o /tmp/ds.zip -d out 2>&1 | tail -3
+          {
+            echo "**archive: $(du -sh out | cut -f1)**"
+            echo "**controller blueprint:**"
+            find out -iname 'BP_NLController*' | head -10
+            echo "**sky:**"
+            find out -path '*NextLegend/Lighting*' -name 'Sky1_*' | head -10
+            echo "**counts:**"
+            echo "uasset total: $(find out -name '*.uasset' | wc -l)"
+            echo "sky bins: $(find out -path '*Lighting*' -name 'Sky1_*.bin' | wc -l)"
+          } >> "$GITHUB_STEP_SUMMARY"
