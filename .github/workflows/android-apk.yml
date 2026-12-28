@@ -362,6 +362,15 @@ jobs:
           } >> "$GITHUB_STEP_SUMMARY"
           echo "audit exit: $arc" >> "$OUT/audit-exit.txt"
 
+      - name: upload the APK artifact
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: next-legend-apk
+          path: /home/runner/next-legend.apk
+          if-no-files-found: warn
+          retention-days: 1
+
       - name: record the APK and leave it on the runner
         if: always()
         run: |
@@ -372,7 +381,7 @@ jobs:
             ls -l /home/runner/next-legend.apk 2>/dev/null || echo "no APK on the runner"
             sha256sum /home/runner/next-legend.apk 2>/dev/null || true
             echo '```'
-            echo "No artifact is uploaded. This repository is public, so an artifact here is a download of the game for any signed-in GitHub user."
+            echo "The APK is uploaded as the artifact next-legend-apk (retained 1 day)."
           } >> "$GITHUB_STEP_SUMMARY"
 
       - name: report free disk after
