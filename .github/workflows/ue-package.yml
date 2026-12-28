@@ -487,15 +487,14 @@ jobs:
           df -h / >> "$GITHUB_STEP_SUMMARY"
           echo '```' >> "$GITHUB_STEP_SUMMARY"
 
-      - name: upload logs
+      - name: leave the logs on the runner
         if: always()
-        uses: actions/upload-artifact@v4
-        with:
-          name: ue-tests-logs
-          # build.log quotes compiler lines from the private next-legend source and
-          # this repository is public, so it is deliberately not uploaded.
-          path: |
-            /home/runner/out
-            !/home/runner/out/build.log
-          if-no-files-found: warn
-
+        run: |
+          set -uo pipefail
+          {
+            echo "#### what the run leaves behind"
+            echo '```'
+            ls -l /home/runner/out | head -40 || true
+            echo '```'
+            echo "No artifact is uploaded. This repository is public, so an artifact here is a download of the staged game build for any signed-in GitHub user."
+          } >> "$GITHUB_STEP_SUMMARY"
