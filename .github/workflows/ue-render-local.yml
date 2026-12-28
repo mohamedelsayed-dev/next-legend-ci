@@ -132,14 +132,23 @@ jobs:
           sudo -u ue env DISPLAY=:99 HOME=/home/ue USER=ue \
             VK_ICD_FILENAMES=/usr/share/vulkan/icd.d/lvp_icd.json \
             stdbuf -oL -eL timeout "$SECS" "$EXE_UE" \
-            -RenderOffscreen -windowed -ResX=1280 -ResY=720 -nosound -log -unattended -vulkan \
+            -windowed -ResX=1280 -ResY=720 -nosound -log -unattended -vulkan \
+            -ExecCmds="HighResShot 1280x720" \
             > /tmp/client.out 2>&1 &
-          CPID=$!
           for i in $(seq 1 "$SECS"); do
             sleep 1
-            if [ $((i % 30)) -eq 0 ]; then echo "-- ${i}s --"; tail -3 /tmp/client.out 2>/dev/null; fi
-            kill -0 $CPID 2>/dev/null || { echo "client exited at ${i}s"; break; }
+            if [ $((i % 30)) -eq 0 ]; then
+              echo "-- ${i}s -- running: $(pgrep -f 'Binaries/Linux/ue59' | head -1 || echo none)"
+              tail -2 /tmp/client.out 2>/dev/null
+              DISPLAY=:99 import -window root /tmp/frame_${i}.png 2>/dev/null || true
+              ls -l /tmp/frame_${i}.png 2>/dev/null || true
+            fi
           done
+          pkill -f 'Binaries/Linux/ue59' || true
+          echo "== screenshots at 30s intervals"
+          ls -l /tmp/frame_*.png 2>/dev/null || echo "(none)"
+          BIG=$(ls -S /tmp/frame_*.png 2>/dev/null | head -1)
+          [ -n "$BIG" ] && cp "$BIG" /tmp/frame.png && echo "chose $BIG -> /tmp/frame.png"
           echo "== client stdout, last 60 lines"
           tail -60 /tmp/client.out 2>/dev/null || echo "(no stdout)"
           echo "== screenshot"
