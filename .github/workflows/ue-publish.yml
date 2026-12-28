@@ -1,0 +1,108 @@
+name: ue-publish
+
+# Publishes a staged build that an earlier ue-package run already produced, without recooking.
+# Downloads the ue-tests-logs artifact of the given run, finds the staged tree, tars it and
+# uploads it to Kaggle as a private dataset with bearer auth.
+
+on:
+  workflow_dispatch:
+    inputs:
+      run_id:
+        description: "ue-package run id whose ue-tests-logs artifact holds the staged build."
+        required: true
+      kaggle_id:
+        description: "owner/slug of the Kaggle dataset."
+        required: true
+        default: "mohamedelsayed1200/next-legend-staged"
+      kaggle_title:
+        description: "Dataset title for the first publish."
+        required: false
+        default: "Next Legend staged Linux build"
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - name: download the staged build from the package run
+        uses: actions/download-artifact@v4
+        with:
+          name: ue-tests-logs
+          run-id: ${{ inputs.run_id }}
+          github-token: ${{ secrets.REPO_TOKEN }}
+          path: out
+
+      - name: locate the staged tree and report it
+        run: |
+          set -uo pipefail
+          echo "artifact top level:"; ls -la out | head -20
+          STAGE=$(find out -maxdepth 5 -type d -name stage | head -1)
+          if [ -z "$STAGE" ]; then echo "::error::no stage directory in the artifact"; find out -maxdepth 3 -type d | head -30; exit 1; fi
+          echo "stage=$STAGE" | tee -a "$GITHUB_ENV"
+          du -sh "$STAGE"
+          du -sb "$STAGE"
+          ls -la "$STAGE" | head -20
+          echo "- staged: $STAGE" >> "$GITHUB_STEP_SUMMARY"
+          du -sh "$STAGE" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: publish the staged build to Kaggle
+        env:
+          KAGGLE_KEY: ${{ secrets.KAGGLE_KEY }}
+          KAGGLE_ID: ${{ inputs.kaggle_id }}
+          KAGGLE_TITLE: ${{ inputs.kaggle_title }}
+        run: |
+          set -uo pipefail
+          if [ -z "${KAGGLE_KEY:-}" ]; then echo "::error::KAGGLE_KEY secret is not set"; exit 1; fi
+          KAGGLE_DIR=/home/runner/publish
+          rm -rf "$KAGGLE_DIR"; mkdir -p "$KAGGLE_DIR"
+          tar -C "$STAGE" -cf "$KAGGLE_DIR/ue59-linux-staged.tar" .
+          ls -l "$KAGGLE_DIR"
+          export KAGGLE_DIR
+          python3 - <<'PY'
+          import json, mimetypes, os, urllib.request
+          key = os.environ["KAGGLE_KEY"]
+          folder = os.environ["KAGGLE_DIR"]
+          owner, slug = os.environ["KAGGLE_ID"].split("/")
+          title = os.environ["KAGGLE_TITLE"]
+          base = "https://www.kaggle.com/api/v1"
+
+          def call(path, payload):
+              req = urllib.request.Request(base + path, data=json.dumps(payload).encode(),
+                                           headers={"Authorization": "Bearer " + key,
+                                                    "Content-Type": "application/json"}, method="POST")
+              with urllib.request.urlopen(req, timeout=600) as r:
+                  return r.status, json.loads(r.read().decode("utf-8", "replace"))
+
+          tokens = []
+          for name in sorted(os.listdir(folder)):
+              p = os.path.join(folder, name)
+              size = os.path.getsize(p)
+              ctype = mimetypes.guess_type(p)[0] or "application/octet-stream"
+              st, body = call("/blobs/upload", {"type": "DATASET", "name": name,
+                                                "contentType": ctype, "contentLength": size})
+              print("blob", name, st, flush=True)
+              if st != 200 or not body.get("token"):
+                  raise SystemExit("blob start failed: %s %s" % (st, body))
+              with open(p, "rb") as fh:
+                  req = urllib.request.Request(body["createUrl"], data=fh, method="PUT",
+                                               headers={"Content-Length": str(size), "Content-Type": ctype})
+                  with urllib.request.urlopen(req, timeout=3600) as r:
+                      print("put", name, r.status, flush=True)
+                      if r.status not in (200, 201):
+                          raise SystemExit("PUT failed %s" % r.status)
+              tokens.append(body["token"])
+          st, body = call("/datasets/create/new", {"title": title, "slug": slug, "ownerSlug": owner,
+                                                   "licenseName": "CC0-1.0", "isPrivate": True,
+                                                   "files": [{"token": t} for t in tokens]})
+          print("create", st, body, flush=True)
+          if st != 200 or body.get("hasError"):
+              st, body = call("/datasets/create/version/%s/%s" % (owner, slug),
+                              {"versionNotes": "new build", "files": [{"token": t} for t in tokens]})
+              print("version", st, body, flush=True)
+          PY
+          echo "#### kaggle" >> "$GITHUB_STEP_SUMMARY"
+          echo "done" >> "$GITHUB_STEP_SUMMARY"
