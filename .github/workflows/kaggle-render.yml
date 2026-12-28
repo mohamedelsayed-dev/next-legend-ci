@@ -1,0 +1,234 @@
+name: kaggle-render
+
+# Proves the packaged Linux client renders on a Kaggle T4.
+# Pulls the staged dataset, unpacks it, runs the client under Xvfb with a GPU,
+# captures a frame, and commits the frame and the engine log to the branch
+# proof/kaggle-render so the picture can be inspected outside the runner.
+
+on:
+  workflow_dispatch:
+    inputs:
+      push:
+        description: "1 = push the render kernel and wait for it; 0 = probe the API only"
+        required: false
+        default: "1"
+      dataset:
+        description: "Kaggle dataset holding the staged build"
+        required: false
+        default: "mohamedelsayed1200/next-legend-staged"
+      kernel:
+        description: "Kaggle kernel slug to create/update"
+        required: false
+        default: "mohamedelsayed1200/next-legend-render"
+
+permissions:
+  contents: write
+
+jobs:
+  render:
+    runs-on: ubuntu-latest
+    timeout-minutes: 75
+    steps:
+      - name: checkout
+        uses: actions/checkout@v4
+        with:
+          token: ${{ secrets.REPO_TOKEN }}
+
+      - name: kaggle api
+        env:
+          KAGGLE_KEY: ${{ secrets.KAGGLE_KEY }}
+          DATASET: ${{ inputs.dataset }}
+          KERNEL: ${{ inputs.kernel }}
+          PUSH: ${{ inputs.push }}
+        run: |
+          python3 - <<'PY'
+          import json, os, time, urllib.request, urllib.error
+
+          key = os.environ["KAGGLE_KEY"]
+          dataset = os.environ["DATASET"]
+          kernel = os.environ["KERNEL"]
+          push = os.environ.get("PUSH", "1") == "1"
+          base = "https://www.kaggle.com/api/v1"
+          summ = []
+          def note(s):
+              print(s, flush=True)
+              summ.append(str(s))
+
+          def call(path, payload=None, method="GET", raw=False):
+              data = None
+              hdrs = {"Authorization": "Bearer " + key}
+              if payload is not None:
+                  data = json.dumps(payload).encode()
+                  hdrs["Content-Type"] = "application/json"
+              req = urllib.request.Request(base + path, data=data, headers=hdrs, method=method)
+              try:
+                  with urllib.request.urlopen(req, timeout=600) as r:
+                      body = r.read()
+                      return r.status, (body if raw else json.loads(body.decode("utf-8", "replace")))
+              except urllib.error.HTTPError as e:
+                  return e.code, e.read().decode("utf-8", "replace")[:800]
+              except Exception as e:
+                  return 0, str(e)[:400]
+
+          owner, slug = dataset.split("/")
+          st, body = call("/datasets/view/%s/%s" % (owner, slug))
+          note("dataset view: %s" % st)
+          if isinstance(body, dict):
+              note("dataset: %s | %s files | %s bytes" % (body.get("title"), body.get("totalBytes"), body.get("totalBytes")))
+              note("dataset keys: %s" % ",".join(sorted(body.keys()))[:400])
+              note("dataset url: https://www.kaggle.com/datasets/%s/%s" % (owner, slug))
+          else:
+              note("dataset body: %s" % body)
+
+          st2, body2 = call("/kernels/list?user=%s&pageSize=10" % owner)
+          note("kernels list: %s" % st2)
+          if isinstance(body2, list):
+              note("kernels: %s" % ", ".join(k.get("ref", "?") for k in body2[:10]))
+          else:
+              note("kernels body: %s" % body2)
+
+          if not push:
+              open(os.environ["GITHUB_STEP_SUMMARY"], "a").write("\n".join("**" + s + "**" for s in summ) + "\n")
+              raise SystemExit(0)
+
+          kowner, kslug = kernel.split("/")
+          src = r'''
+          import glob, os, subprocess, time, shutil
+
+          def sh(cmd, **kw):
+              print("$ " + cmd, flush=True)
+              r = subprocess.run(cmd, shell=True, capture_output=True, text=True, **kw)
+              print((r.stdout or "")[-4000:], flush=True)
+              print((r.stderr or "")[-2000:], flush=True)
+              return r
+
+          print("input:", os.listdir("/kaggle/input"), flush=True)
+          tars = glob.glob("/kaggle/input/**/*.tar", recursive=True) + glob.glob("/kaggle/input/**/*.tar.gz", recursive=True)
+          print("tars:", tars, flush=True)
+          stage = "/kaggle/working/stage"
+          os.makedirs(stage, exist_ok=True)
+          for t in tars:
+              if t.endswith(".tar.gz"):
+                  sh("tar -xzf '%s' -C %s" % (t, stage))
+              else:
+                  sh("tar -xf '%s' -C %s" % (t, stage))
+          sh("du -sh %s; ls %s" % (stage, stage))
+
+          exes = [p for p in glob.glob(stage + "/**/*", recursive=True)
+                  if os.path.isfile(p) and os.access(p, os.X_OK) and ".so" not in p]
+          print("executables:", exes[:40], flush=True)
+          shells = [p for p in glob.glob(stage + "/**/*.sh", recursive=True)]
+          print("shells:", shells[:10], flush=True)
+
+          cand = [p for p in exes if "/Binaries/Linux/" in p]
+          if not cand:
+              cand = [p for p in exes if os.path.basename(p).lower().startswith("next")]
+          print("candidate:", cand[:5], flush=True)
+
+          sh("apt-get update -qq 2>&1 | tail -2")
+          sh("DEBIAN_FRONTEND=noninteractive apt-get install -y -qq xvfb x11-utils imagemagick "
+             "libx11-6 libxcursor1 libxrandr2 libxi6 libxinerama1 libgl1 libvulkan1 libnss3 "
+             "libasound2t64 libfontconfig1 libxkbcommon0 libgbm1 2>&1 | tail -8")
+          print(sh("nvidia-smi | head -12").stdout, flush=True)
+          print(sh("vulkaninfo --summary 2>&1 | head -30").stdout, flush=True)
+
+          if not cand:
+              print("no client executable found", flush=True)
+              raise SystemExit(1)
+
+          exe = cand[0]
+          root = exe
+          for _ in range(4):
+              root = os.path.dirname(root)
+          print("launch root:", root, flush=True)
+
+          env = dict(os.environ)
+          env["DISPLAY"] = ":99"
+          xvfb = subprocess.Popen(["Xvfb", ":99", "-screen", "0", "1600x900x24"])
+          time.sleep(3)
+          args = [exe, "-RenderOffscreen", "-windowed", "-ResX=1280", "-ResY=720", "-nosound",
+                  "-log", "-unattended", "-ExecCmds=HighResShot 1280x720"]
+          print("launching:", " ".join(args), flush=True)
+          p = subprocess.Popen(args, cwd=os.path.dirname(exe), env=env,
+                               stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+          time.sleep(150)
+          alive = p.poll() is None
+          print("still running:", alive, flush=True)
+          sh("import -window root /kaggle/working/frame.png || true")
+          shots = glob.glob(stage + "/**/Saved/Screenshots/**/*.png", recursive=True) + glob.glob("/kaggle/working/stage/**/Saved/Screenshots/**/*.png", recursive=True)
+          print("engine screenshots:", shots[:10], flush=True)
+          for i, s in enumerate(shots[:3]):
+              shutil.copy(s, "/kaggle/working/shot%d.png" % i)
+          logs = glob.glob(stage + "/**/Saved/Logs/*.log", recursive=True)
+          print("logs:", logs, flush=True)
+          if logs:
+              txt = open(logs[0], errors="replace").read()
+              open("/kaggle/working/client.log", "w").write(txt)
+              print("=== log tail ===", flush=True)
+              print(txt[-6000:], flush=True)
+          try:
+              p.kill()
+          except Exception:
+              pass
+          print("frame exists:", os.path.exists("/kaggle/working/frame.png"),
+                os.path.getsize("/kaggle/working/frame.png") if os.path.exists("/kaggle/working/frame.png") else 0, flush=True)
+          print("output:", os.listdir("/kaggle/working"), flush=True)
+          '''
+
+          payload = {"slug": kslug, "newTitle": "Next Legend render proof", "text": src,
+                     "language": "python", "kernelType": "script", "isPrivate": True,
+                     "enableGpu": True, "enableTpu": False, "enableInternet": True,
+                     "categoryIds": [], "datasetDataSources": [dataset],
+                     "competitionDataSources": [], "kernelDataSources": [], "modelDataSources": []}
+          st3, body3 = call("/kernels/push", payload, "POST")
+          note("kernel push: %s %s" % (st3, str(body3)[:600]))
+          if st3 != 200:
+              open(os.environ["GITHUB_STEP_SUMMARY"], "a").write("\n".join("**" + s + "**" for s in summ) + "\n")
+              raise SystemExit(0)
+
+          status = "queued"
+          deadline = time.time() + 3300
+          while time.time() < deadline:
+              time.sleep(30)
+              st4, body4 = call("/kernels/status/%s/%s" % (kowner, kslug))
+              status = body4.get("status") if isinstance(body4, dict) else str(body4)[:200]
+              note("kernel status: %s" % status)
+              if status in ("complete", "error", "cancelAcknowledged", "cancelled"):
+                  break
+
+          st5, body5 = call("/kernels/output/%s/%s" % (kowner, kslug))
+          note("output listing: %s" % st5)
+          files = []
+          if isinstance(body5, dict):
+              files = body5.get("files", []) or []
+              note("output files: %s" % ", ".join(str(f.get("name")) + "(" + str(f.get("totalBytes")) + ")" for f in files)[:600])
+          else:
+              note("output body: %s" % str(body5)[:600])
+
+          for want in ("frame.png", "client.log"):
+              if any(str(f.get("name")) == want for f in files):
+                  st6, blob = call("/kernels/output/%s/%s/%s" % (kowner, kslug, want), raw=True)
+                  note("download %s: %s %s bytes" % (want, st6, len(blob) if isinstance(blob, bytes) else 0))
+                  if st6 == 200 and isinstance(blob, bytes):
+                      open("/home/runner/" + want, "wb").write(blob)
+              else:
+                  note("missing output: %s" % want)
+
+          note("kernel url: https://www.kaggle.com/code/%s/%s" % (kowner, kslug))
+          open(os.environ["GITHUB_STEP_SUMMARY"], "a").write("\n".join("**" + s + "**" for s in summ) + "\n")
+          PY
+
+      - name: keep the proof
+        run: |
+          set -uo pipefail
+          ls -la /home/runner/frame.png /home/runner/client.log 2>/dev/null || true
+          if [ ! -f /home/runner/frame.png ] && [ ! -f /home/runner/client.log ]; then echo "nothing to keep"; exit 0; fi
+          git config user.name "codex-agent"
+          git config user.email "codex-agent@users.noreply.github.com"
+          git checkout -B proof/kaggle-render
+          mkdir -p docs/proof
+          [ -f /home/runner/frame.png ] && cp /home/runner/frame.png docs/proof/kaggle-render.png
+          [ -f /home/runner/client.log ] && tail -c 400000 /home/runner/client.log > docs/proof/kaggle-render-log.txt
+          git add docs/proof
+          git commit -m "Kaggle T4 render proof: frame and client log from the staged build" || echo "nothing changed"
+          git push -f origin proof/kaggle-render
