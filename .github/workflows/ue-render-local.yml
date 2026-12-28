@@ -85,6 +85,7 @@ jobs:
           SECS: ${{ inputs.seconds }}
         run: |
           set -uo pipefail
+          set +e
           exec > >(tee /tmp/render.out) 2>&1
           trap 'cat /tmp/render.out >> "$GITHUB_STEP_SUMMARY"' EXIT
           echo "== tree"
@@ -112,9 +113,9 @@ jobs:
           ls /usr/share/vulkan/icd.d/ 2>&1
 
           echo "== vulkan devices"
-          VK_ICD_FILENAMES=/usr/share/vulkan/icd.d/lvp_icd.x86_64.json vulkaninfo --summary 2>&1 | head -30
+          VK_ICD_FILENAMES=/usr/share/vulkan/icd.d/lvp_icd.json vulkaninfo --summary 2>&1 | head -30 || true
           echo "== device list"
-          VK_ICD_FILENAMES=/usr/share/vulkan/icd.d/lvp_icd.x86_64.json vulkaninfo 2>/dev/null | grep -i -m5 -E "deviceName|driverName|apiVersion" || true
+          VK_ICD_FILENAMES=/usr/share/vulkan/icd.d/lvp_icd.json vulkaninfo 2>/dev/null | grep -i -m5 -E "deviceName|driverName|apiVersion" || true
 
           echo "== non-root user"
           sudo useradd -m -s /bin/bash ue || true
@@ -129,7 +130,7 @@ jobs:
           sudo Xvfb :99 -screen 0 1600x900x24 >/tmp/xvfb.log 2>&1 &
           sleep 3
           sudo -u ue env DISPLAY=:99 HOME=/home/ue USER=ue \
-            VK_ICD_FILENAMES=/usr/share/vulkan/icd.d/lvp_icd.x86_64.json \
+            VK_ICD_FILENAMES=/usr/share/vulkan/icd.d/lvp_icd.json \
             stdbuf -oL -eL timeout "$SECS" "$EXE_UE" \
             -RenderOffscreen -windowed -ResX=1280 -ResY=720 -nosound -log -unattended -vulkan \
             > /tmp/client.out 2>&1 &
